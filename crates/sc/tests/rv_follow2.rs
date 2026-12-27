@@ -1,7 +1,9 @@
 //! Second red team of following GitHub: the fixes for rv_follow.rs. Each test
 //! asserts the wanted behaviour.
 #![cfg(unix)]
+mod beside;
 mod common;
+use beside::{pairs, side_by_side};
 use common::hub::{Hub, git, put};
 use common::{ok, text};
 use std::fs;
@@ -136,102 +138,107 @@ fn g2_a_rewrite_while_mine_was_behind() {
 /// A damaged entry in the link: what is said, and whether connect helps.
 #[test]
 fn g3_a_damaged_entry_has_a_way_out() {
-    let mut bad = vec![];
     let zero = "0".repeat(64);
-    for (what, val) in [
-        (
-            "rewrites",
-            r#"{"main":{"old":"zz","new":null}}"#.to_string(),
-        ),
-        (
-            "rewrites",
-            format!(r#"{{"main":{{"old":"{zero}","new":null}}}}"#),
-        ),
-        ("tips", r#"{"main":"zz"}"#.to_string()),
-        ("tips", format!(r#"{{"main":"{zero}"}}"#)),
-        ("tips", r#"{"main":""}"#.to_string()),
-    ] {
-        for bare in [false, true] {
-            let w = World::new(&[("a.rs", b"a\n")]);
-            let d = w.following("mine", bare);
-            let p = d.join(".sc/local/github.json");
-            let mut j: serde_json::Value = serde_json::from_slice(&fs::read(&p).unwrap()).unwrap();
-            j[what] = serde_json::from_str(&val).unwrap();
-            fs::write(&p, j.to_string()).unwrap();
-            w.theirs(&[("b.rs", b"b\n")], "two");
-            let said = w.story(
-                &d,
-                &[
-                    &["github", "pull"],
-                    &["github", "pull"],
-                    &["github", "connect", "ann/engine"],
-                    &["github", "pull"],
-                ],
-            );
-            if !has(&w, &d, "b.rs") {
-                bad.push(format!("--- {what} {val} bare {bare}\n{said}"));
-            }
+    let cases = pairs(
+        &[
+            (
+                "rewrites",
+                r#"{"main":{"old":"zz","new":null}}"#.to_string(),
+            ),
+            (
+                "rewrites",
+                format!(r#"{{"main":{{"old":"{zero}","new":null}}}}"#),
+            ),
+            ("tips", r#"{"main":"zz"}"#.to_string()),
+            ("tips", format!(r#"{{"main":"{zero}"}}"#)),
+            ("tips", r#"{"main":""}"#.to_string()),
+        ],
+        &[false, true],
+    );
+    let bad = side_by_side(cases, |((what, val), bare)| {
+        let mut bad = vec![];
+        let w = World::new(&[("a.rs", b"a\n")]);
+        let d = w.following("mine", bare);
+        let p = d.join(".sc/local/github.json");
+        let mut j: serde_json::Value = serde_json::from_slice(&fs::read(&p).unwrap()).unwrap();
+        j[what] = serde_json::from_str(&val).unwrap();
+        fs::write(&p, j.to_string()).unwrap();
+        w.theirs(&[("b.rs", b"b\n")], "two");
+        let said = w.story(
+            &d,
+            &[
+                &["github", "pull"],
+                &["github", "pull"],
+                &["github", "connect", "ann/engine"],
+                &["github", "pull"],
+            ],
+        );
+        if !has(&w, &d, "b.rs") {
+            bad.push(format!("--- {what} {val} bare {bare}\n{said}"));
         }
-    }
+        bad
+    })
+    .concat();
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 
 /// Both ways out after a rewrite over my own work, the root commit too.
 #[test]
 fn g4_the_ways_out_with_work_of_mine() {
-    let mut bad = vec![];
-    for root in [false, true] {
-        for way in ["merge", "take", "join"] {
-            let w = World::new(&[("a.rs", b"a\n")]);
-            if !root {
-                w.theirs(&[("x.rs", b"x\n")], "x");
+    let cases = pairs(&[false, true], &["merge", "take", "join"]);
+    let bad = side_by_side(cases, |(root, way)| {
+        let mut bad = vec![];
+        let w = World::new(&[("a.rs", b"a\n")]);
+        if !root {
+            w.theirs(&[("x.rs", b"x\n")], "x");
+        }
+        let d = w.following("mine", false);
+        put(&d, &[("mine.txt", b"mine\n")]);
+        w.at(&d, &["commit", "-m", "mine"]);
+        let mut said = String::new();
+        for n in 0..2 {
+            w.rewrite(&[("x.rs", format!("{n}\n").as_bytes())], "again");
+            said += &w.go(&d, &["github", "pull"]).1;
+        }
+        if way == "merge" {
+            said += &w.go(&d, &["merge", "github/main"]).1;
+            if said.contains("conflict(s)") {
+                said += &w.story(
+                    &d,
+                    &[
+                        &["resolve", "x.rs", "--take", "theirs"],
+                        &["commit", "-m", "joined"],
+                    ],
+                );
             }
-            let d = w.following("mine", false);
-            put(&d, &[("mine.txt", b"mine\n")]);
-            w.at(&d, &["commit", "-m", "mine"]);
-            let mut said = String::new();
-            for n in 0..2 {
-                w.rewrite(&[("x.rs", format!("{n}\n").as_bytes())], "again");
-                said += &w.go(&d, &["github", "pull"]).1;
-            }
-            if way == "merge" {
-                said += &w.go(&d, &["merge", "github/main"]).1;
-                if said.contains("conflict(s)") {
-                    said += &w.story(
-                        &d,
-                        &[
-                            &["resolve", "x.rs", "--take", "theirs"],
-                            &["commit", "-m", "joined"],
-                        ],
-                    );
-                }
+        } else {
+            let flag = if way == "take" {
+                "--take-github"
             } else {
-                let flag = if way == "take" {
-                    "--take-github"
-                } else {
-                    "--join"
-                };
-                said += &w.go(&d, &["github", "pull", flag]).1;
-                if said.contains("changed the same lines") {
-                    said += &w.story(
-                        &d,
-                        &[
-                            &["resolve", "x.rs", "--take", "theirs"],
-                            &["commit", "-m", "joined"],
-                        ],
-                    );
-                }
-                if way == "take" && !w.at(&d, &["branch"]).contains("backup/main-") {
-                    bad.push(format!("no backup\n{said}"));
-                }
+                "--join"
+            };
+            said += &w.go(&d, &["github", "pull", flag]).1;
+            if said.contains("changed the same lines") {
+                said += &w.story(
+                    &d,
+                    &[
+                        &["resolve", "x.rs", "--take", "theirs"],
+                        &["commit", "-m", "joined"],
+                    ],
+                );
             }
-            w.theirs(&[("later.rs", b"l\n")], "later");
-            said += &w.story(&d, &[&["github", "pull"], &["status"]]);
-            if !d.join("later.rs").exists() {
-                bad.push(format!("--- root {root} {way}\n{said}"));
+            if way == "take" && !w.at(&d, &["branch"]).contains("backup/main-") {
+                bad.push(format!("no backup\n{said}"));
             }
         }
-    }
+        w.theirs(&[("later.rs", b"l\n")], "later");
+        said += &w.story(&d, &[&["github", "pull"], &["status"]]);
+        if !d.join("later.rs").exists() {
+            bad.push(format!("--- root {root} {way}\n{said}"));
+        }
+        bad
+    })
+    .concat();
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 
@@ -278,52 +285,56 @@ fn g5_the_way_out_in_a_shared_repository_and_on() {
 /// for what may be public.
 #[test]
 fn g6_our_rules_hold_for_a_landing() {
-    let mut bad = vec![];
-    for (file, rule, agent) in [
-        (".sc-governance", &b"agent-deny * art/**\n"[..], true),
-        (
-            ".sc-governance",
-            b"freeze main 2020-01-01 2099-01-01\n",
-            false,
-        ),
-        (".sc-governance", b"branch main\n", false),
-        (
-            ".sc-visibility",
-            b"public *.rs\npublic .sc-*\nprivate art/**\n",
-            false,
-        ),
-        (".sc-visibility", b"public **\nnever art/**\n", false),
-    ] {
-        for old in [false, true] {
-            let w = World::new(&[("a.rs", b"a\n")]);
-            if old && file == ".sc-governance" {
-                w.theirs(&[("art/x.txt", b"0\n")], "art");
-            }
-            let host = w.following("host", true);
-            w.at(&w.top, &["clone", "host", "mine"]);
-            let mine = w.top.join("mine");
-            put(&mine, &[(file, rule)]);
-            let mut said = w.story(&mine, &[&["commit", "-m", "our rules"], &["push"]]);
-            w.theirs(&[("art/x.txt", b"theirs\n")], "theirs");
-            said += &w
-                .go(
-                    &host,
-                    if agent {
-                        &["--agent", "bot", "github", "pull"]
-                    } else {
-                        &["github", "pull"]
-                    },
-                )
-                .1;
-            let now = w.go(&host, &["cat", "main", "art/x.txt"]).1;
-            if now.contains("theirs") || !said.contains("pushed") {
-                bad.push(format!(
-                    "--- {} old {old}\n{said}{now}",
-                    String::from_utf8_lossy(rule)
-                ));
-            }
+    let cases = pairs(
+        &[
+            (".sc-governance", &b"agent-deny * art/**\n"[..], true),
+            (
+                ".sc-governance",
+                b"freeze main 2020-01-01 2099-01-01\n",
+                false,
+            ),
+            (".sc-governance", b"branch main\n", false),
+            (
+                ".sc-visibility",
+                b"public *.rs\npublic .sc-*\nprivate art/**\n",
+                false,
+            ),
+            (".sc-visibility", b"public **\nnever art/**\n", false),
+        ],
+        &[false, true],
+    );
+    let bad = side_by_side(cases, |((file, rule, agent), old)| {
+        let mut bad = vec![];
+        let w = World::new(&[("a.rs", b"a\n")]);
+        if old && file == ".sc-governance" {
+            w.theirs(&[("art/x.txt", b"0\n")], "art");
         }
-    }
+        let host = w.following("host", true);
+        w.at(&w.top, &["clone", "host", "mine"]);
+        let mine = w.top.join("mine");
+        put(&mine, &[(file, rule)]);
+        let mut said = w.story(&mine, &[&["commit", "-m", "our rules"], &["push"]]);
+        w.theirs(&[("art/x.txt", b"theirs\n")], "theirs");
+        said += &w
+            .go(
+                &host,
+                if agent {
+                    &["--agent", "bot", "github", "pull"]
+                } else {
+                    &["github", "pull"]
+                },
+            )
+            .1;
+        let now = w.go(&host, &["cat", "main", "art/x.txt"]).1;
+        if now.contains("theirs") || !said.contains("pushed") {
+            bad.push(format!(
+                "--- {} old {old}\n{said}{now}",
+                String::from_utf8_lossy(rule)
+            ));
+        }
+        bad
+    })
+    .concat();
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 
@@ -365,13 +376,10 @@ fn g7_two_pulls_at_once() {
 /// Killed at any moment of a pull that follows a rewrite.
 #[test]
 fn g8_a_rewrite_pull_killed_anywhere() {
-    let mut bad = vec![];
     let mut cut = 0;
     let w = World::new(&[("a.rs", b"a\n")]);
     w.theirs(&[("password.txt", b"oops\n")], "oops");
-    let ds: Vec<_> = (0..9)
-        .map(|n| w.following(&format!("m{n}"), n % 2 == 1))
-        .collect();
+    let ds = side_by_side(0..9, |n| w.following(&format!("m{n}"), n % 2 == 1));
     fs::remove_file(w.w.join("password.txt")).unwrap();
     w.rewrite(&[("b.rs", b"b\n")], "without");
     let t = std::time::Instant::now();
@@ -388,6 +396,10 @@ fn g8_a_rewrite_pull_killed_anywhere() {
         if !ch.wait().unwrap().success() {
             cut += 1;
         }
+    }
+    // Only the pulls that are killed are timed: what comes after each is not.
+    let bad = side_by_side(ds.iter().enumerate().skip(1), |(n, d)| {
+        let mut bad = vec![];
         let said = w.story(
             d,
             &[&["status"], &["github", "pull"], &["branch"], &["status"]],
@@ -395,7 +407,9 @@ fn g8_a_rewrite_pull_killed_anywhere() {
         if has(&w, d, "password.txt") || !has(&w, d, "b.rs") || said.contains("backup/") {
             bad.push(format!("--- {n}\n{said}"));
         }
-    }
+        bad
+    })
+    .concat();
     eprintln!("{cut} cut of {full} ms");
     assert!(bad.is_empty(), "{cut} cut\n{}", bad.join("\n"));
 }
@@ -739,47 +753,49 @@ fn g16_an_agent_does_not_move_a_branch_along() {
 /// next one goes on. Anything of ours among those files still stops it.
 #[test]
 fn g17_a_pull_stopped_between_the_files_and_the_branch_goes_on() {
-    for rewrite in [false, true] {
-        for ours in ["none", "other text", "a file more", "back again"] {
-            let w = World::new(&[("a.rs", b"a\n")]);
-            w.theirs(&[("password.txt", b"oops\n")], "oops");
-            let d = w.following("mine", false);
-            fs::remove_file(w.w.join("password.txt")).unwrap();
-            if rewrite {
-                w.rewrite(&[("b.rs", b"b\n")], "without");
-            } else {
-                w.theirs(&[("b.rs", b"b\n")], "without");
-            }
-            // As it was left.
-            fs::remove_file(d.join("password.txt")).unwrap();
-            put(&d, &[("b.rs", b"b\n")]);
-            match ours {
-                "other text" => put(&d, &[("b.rs", b"mine\n")]),
-                "a file more" => put(&d, &[("c.rs", b"mine\n")]),
-                "back again" => put(&d, &[("password.txt", b"mine\n")]),
-                _ => {}
-            }
-            let (code, said) = w.go(&d, &["github", "pull"]);
-            let moved = w.go(&d, &["cat", "main", "b.rs"]).0 == Some(0);
-            assert_eq!(moved, ours == "none", "{rewrite} {ours}: {said}");
-            assert_eq!(code, Some(i32::from(!moved)), "{rewrite} {ours}: {said}");
-            if moved {
-                assert!(!has(&w, &d, "password.txt"), "{said}");
-                let status = w.go(&d, &["status"]).1;
-                assert!(
-                    status.contains("nothing") || status.contains("clean"),
-                    "{status}"
-                );
-            } else {
-                let name = match ours {
-                    "other text" => "b.rs",
-                    "a file more" => "c.rs",
-                    _ => "password.txt",
-                };
-                assert_eq!(fs::read(d.join(name)).unwrap(), b"mine\n", "{said}");
-            }
+    let cases = pairs(
+        &[false, true],
+        &["none", "other text", "a file more", "back again"],
+    );
+    side_by_side(cases, |(rewrite, ours)| {
+        let w = World::new(&[("a.rs", b"a\n")]);
+        w.theirs(&[("password.txt", b"oops\n")], "oops");
+        let d = w.following("mine", false);
+        fs::remove_file(w.w.join("password.txt")).unwrap();
+        if rewrite {
+            w.rewrite(&[("b.rs", b"b\n")], "without");
+        } else {
+            w.theirs(&[("b.rs", b"b\n")], "without");
         }
-    }
+        // As it was left.
+        fs::remove_file(d.join("password.txt")).unwrap();
+        put(&d, &[("b.rs", b"b\n")]);
+        match ours {
+            "other text" => put(&d, &[("b.rs", b"mine\n")]),
+            "a file more" => put(&d, &[("c.rs", b"mine\n")]),
+            "back again" => put(&d, &[("password.txt", b"mine\n")]),
+            _ => {}
+        }
+        let (code, said) = w.go(&d, &["github", "pull"]);
+        let moved = w.go(&d, &["cat", "main", "b.rs"]).0 == Some(0);
+        assert_eq!(moved, ours == "none", "{rewrite} {ours}: {said}");
+        assert_eq!(code, Some(i32::from(!moved)), "{rewrite} {ours}: {said}");
+        if moved {
+            assert!(!has(&w, &d, "password.txt"), "{said}");
+            let status = w.go(&d, &["status"]).1;
+            assert!(
+                status.contains("nothing") || status.contains("clean"),
+                "{status}"
+            );
+        } else {
+            let name = match ours {
+                "other text" => "b.rs",
+                "a file more" => "c.rs",
+                _ => "password.txt",
+            };
+            assert_eq!(fs::read(d.join(name)).unwrap(), b"mine\n", "{said}");
+        }
+    });
 }
 
 /// A file somebody locked holds a branch where it is when GitHub rewrites
@@ -787,7 +803,8 @@ fn g17_a_pull_stopped_between_the_files_and_the_branch_goes_on() {
 #[test]
 fn g18_a_rewrite_does_not_take_a_locked_file() {
     // `seen`: it came in before the lock, and only the branch is behind.
-    for (bare, seen) in [(false, false), (false, true), (true, false), (true, true)] {
+    let cases = [(false, false), (false, true), (true, false), (true, true)];
+    side_by_side(cases, |(bare, seen)| {
         let w = World::new(&[("a.rs", b"a\n"), (".sc-visibility", b"public **\n")]);
         let d = w.following("mine", bare);
         let at = if bare {
@@ -813,7 +830,7 @@ fn g18_a_rewrite_does_not_take_a_locked_file() {
         let (_, said) = w.go(&d, &["github", "pull"]);
         let now = w.at(&d, &["cat", "main", "a.rs"]);
         assert_eq!(now, "b\n", "bare {bare} seen {seen}: {said}");
-    }
+    });
 }
 
 /// Going on from GitHub's is refused while a merge waits: what was settled

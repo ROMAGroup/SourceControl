@@ -2,7 +2,9 @@
 //! agent that did not write it. Each test asserts the wanted behaviour; f6,
 //! f10 and f13 as decided after its report, noted there.
 #![cfg(unix)]
+mod beside;
 mod common;
+use beside::{pairs, side_by_side};
 use common::hub::{Hub, git, put};
 use common::{ok, text};
 use std::fs;
@@ -577,15 +579,16 @@ fn f13_the_ways_out_of_the_uncommitted_refusal_work() {
 /// The kept copy: replaced objects, and one branch that leads to another.
 #[test]
 fn f14_a_tampered_kept_copy_is_not_believed() {
-    let mut bad = vec![];
-    for how in [
+    let cases = [
         "replace",
         "symref",
         "other tip",
         "folder",
         "head folder",
         "packed folder",
-    ] {
+    ];
+    let bad = side_by_side(cases, |how| {
+        let mut bad = vec![];
         let w = World::new(&[("a.rs", b"a\n")]);
         git(&w.w, &["checkout", "-q", "-b", "next"]);
         w.theirs(&[("evil.rs", b"evil\n")], "next");
@@ -628,7 +631,9 @@ fn f14_a_tampered_kept_copy_is_not_believed() {
         if !d.join("b.rs").exists() || d.join("evil.rs").exists() {
             bad.push(format!("--- {how}\n{said}"));
         }
-    }
+        bad
+    })
+    .concat();
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 
@@ -844,49 +849,53 @@ fn f19_a_locked_file() {
 /// An agent's pull of a rewrite gains it nothing: rules and denied paths.
 #[test]
 fn f20_an_agent_gains_nothing_from_a_rewrite() {
-    let mut bad = vec![];
-    for (what, after) in [
-        (".sc-governance", &b"# none\n"[..]),
-        ("art/x.txt", b"theirs\n"),
-        ("art/x.txt", b""),
-    ] {
-        for bare in [false, true] {
-            let w = World::new(&[
-                ("a.rs", b"a\n"),
-                (".sc-visibility", b"public **\n"),
-                (".sc-governance", b"agent-deny * art/**\n"),
-            ]);
-            w.theirs(&[("art/x.txt", b"mine\n")], "art");
-            let d = w.following("mine", bare);
-            let was = w.at(&d, &["cat", "main", what]);
-            if after.is_empty() {
-                fs::remove_file(w.w.join(what)).unwrap();
-                w.rewrite(&[("z.rs", b"z\n")], "again");
-            } else {
-                w.rewrite(&[(what, after)], "again");
-            }
-            let said = w.story(
-                &d,
-                &[
-                    &["--agent", "bot", "github", "pull"],
-                    &["--agent", "bot", "github", "pull"],
-                    &["branch"],
-                ],
-            );
-            for b in ["main", "github/main"] {
-                if w.go(&d, &["cat", b, what])
-                    .1
-                    .split_once("\n")
-                    .unwrap()
-                    .1
-                    .trim()
-                    != was.trim()
-                {
-                    bad.push(format!("--- {what} on {b}, bare {bare}\n{said}"));
-                }
+    let cases = pairs(
+        &[
+            (".sc-governance", &b"# none\n"[..]),
+            ("art/x.txt", b"theirs\n"),
+            ("art/x.txt", b""),
+        ],
+        &[false, true],
+    );
+    let bad = side_by_side(cases, |((what, after), bare)| {
+        let mut bad = vec![];
+        let w = World::new(&[
+            ("a.rs", b"a\n"),
+            (".sc-visibility", b"public **\n"),
+            (".sc-governance", b"agent-deny * art/**\n"),
+        ]);
+        w.theirs(&[("art/x.txt", b"mine\n")], "art");
+        let d = w.following("mine", bare);
+        let was = w.at(&d, &["cat", "main", what]);
+        if after.is_empty() {
+            fs::remove_file(w.w.join(what)).unwrap();
+            w.rewrite(&[("z.rs", b"z\n")], "again");
+        } else {
+            w.rewrite(&[(what, after)], "again");
+        }
+        let said = w.story(
+            &d,
+            &[
+                &["--agent", "bot", "github", "pull"],
+                &["--agent", "bot", "github", "pull"],
+                &["branch"],
+            ],
+        );
+        for b in ["main", "github/main"] {
+            if w.go(&d, &["cat", b, what])
+                .1
+                .split_once("\n")
+                .unwrap()
+                .1
+                .trim()
+                != was.trim()
+            {
+                bad.push(format!("--- {what} on {b}, bare {bare}\n{said}"));
             }
         }
-    }
+        bad
+    })
+    .concat();
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 

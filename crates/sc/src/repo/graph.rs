@@ -108,7 +108,7 @@ impl Repo {
             if self.known(&mut g, &c).is_some() {
                 continue;
             }
-            let parents = self.read_commit(&c)?.parents;
+            let parents = self.parents_of(&c)?;
             if parents_done {
                 let n = parents
                     .iter()
@@ -201,7 +201,7 @@ impl Repo {
     fn checked_parents(&self, id: &str) -> Result<Parents> {
         let n = self.generation(id)?;
         let mut out = Vec::new();
-        for p in self.read_commit(id)?.parents {
+        for p in self.parents_of(id)? {
             let pn = self.generation(&p)?;
             if pn >= n {
                 return Ok(Err(Inconsistent));
@@ -266,7 +266,7 @@ impl Repo {
                 return Ok(true);
             }
             if seen.insert(id.clone()) {
-                q.extend(self.read_commit(&id)?.parents);
+                q.extend(self.parents_of(&id)?);
             }
         }
         Ok(false)
@@ -517,7 +517,7 @@ impl Repo {
         let mut q: Vec<String> = tips.iter().map(|t| t.to_string()).collect();
         while let Some(id) = q.pop() {
             if !without.contains(&id) && seen.insert(id.clone()) {
-                q.extend(self.read_commit(&id)?.parents);
+                q.extend(self.parents_of(&id)?);
             }
         }
         Ok(seen)
@@ -532,7 +532,7 @@ impl Repo {
                 return Ok(true);
             }
             if seen.insert(c.clone()) {
-                q.extend(self.read_commit(&c)?.parents);
+                q.extend(self.parents_of(&c)?);
             }
         }
         Ok(false)
@@ -550,7 +550,7 @@ impl Repo {
             if of.contains(&id) {
                 out.insert(id);
             } else if seen.insert(id.clone()) {
-                q.extend(self.read_commit(&id)?.parents);
+                q.extend(self.parents_of(&id)?);
             }
         }
         Ok(out)
@@ -636,6 +636,15 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let r = Repo::init(d.path()).unwrap();
         (d, r)
+    }
+
+    /// The same repository, opened as the next command does: it knows no
+    /// generation yet. The commits themselves, which nothing changes, are not
+    /// read from the disk each time.
+    fn fresh(r: &Repo) -> Repo {
+        let f = Repo::open(&r.root).unwrap();
+        *f.commits.lock().unwrap() = r.commits.lock().unwrap().clone();
+        f
     }
 
     #[test]
@@ -753,20 +762,20 @@ mod tests {
             for _ in 0..300 {
                 let a = &ids[rng.below(ids.len())];
                 let b = &ids[rng.below(ids.len())];
-                let fresh = Repo::open(d.path()).unwrap();
+                let new = fresh(&r);
                 let truth = r.range_slow(&[a], &[b]).unwrap();
-                let got = fresh.range_fast(a, b).unwrap();
+                let got = new.range_fast(a, b).unwrap();
                 for c in &truth {
                     assert!(got.contains(c), "seed {seed}: range({a}, {b}) lost {c}");
                 }
-                let fresh = Repo::open(d.path()).unwrap();
+                let new = fresh(&r);
                 assert_eq!(
-                    fresh.merge_base_fast(a, b).unwrap(),
+                    new.merge_base_fast(a, b).unwrap(),
                     r.merge_base_slow(a, b).unwrap(),
                     "seed {seed}: merge_base({a}, {b}) with wrong generations"
                 );
-                let fresh = Repo::open(d.path()).unwrap();
-                if fresh.is_ancestor_fast(a, b).unwrap() {
+                let new = fresh(&r);
+                if new.is_ancestor_fast(a, b).unwrap() {
                     assert!(r.is_ancestor_slow(a, b).unwrap(), "seed {seed}: false yes");
                 }
             }
@@ -823,24 +832,28 @@ mod tests {
                 for _ in 0..15 {
                     let a = &ids[rng.below(ids.len())];
                     let b = &ids[rng.below(ids.len())];
-                    let fresh = Repo::open(d.path()).unwrap();
+                    let new = fresh(&r);
                     assert_eq!(
-                        fresh.is_ancestor_fast(a, b).unwrap(),
+                        new.is_ancestor_fast(a, b).unwrap(),
                         r.is_ancestor_slow(a, b).unwrap(),
                         "seed {seed}: is_ancestor({a}, {b}), commit {bad} planted as {val}"
                     );
-                    let fresh = Repo::open(d.path()).unwrap();
+                    let new = fresh(&r);
                     assert_eq!(
-                        fresh.merge_base_fast(a, b).unwrap(),
+                        new.merge_base_fast(a, b).unwrap(),
                         r.merge_base_slow(a, b).unwrap(),
                         "seed {seed}: merge_base({a}, {b}), commit {bad} planted as {val}"
                     );
-                    let fresh = Repo::open(d.path()).unwrap();
-                    let got = fresh.range_fast(a, b).unwrap();
+                    let new = fresh(&r);
+                    let got = new.range_fast(a, b).unwrap();
                     for c in r.range_slow(&[a], &[b]).unwrap() {
                         assert!(got.contains(&c), "seed {seed}: range({a}, {b}) lost {c}");
                     }
-                    plant(d.path(), &text);
+                    // Nothing here writes in it: it is as it was, or gone,
+                    // when the wrong number was noticed.
+                    if !d.path().join(".sc/local/commit-graph").exists() {
+                        plant(d.path(), &text);
+                    }
                 }
             }
         }

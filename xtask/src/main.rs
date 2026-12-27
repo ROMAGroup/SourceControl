@@ -1054,6 +1054,7 @@ fn audit() -> Vec<Step> {
         "sc-host/src/lib.rs",
         "sc-host/src/main.rs",
         "sc-rights/src/lib.rs",
+        "sc-seal/src/lib.rs",
     ];
     steps.push(Step {
         name: "unsafe code forbidden",
@@ -1472,9 +1473,10 @@ mod tests {
     fn every_part_builds_the_same_packages() {
         let picked = |packages: &[&str]| {
             let out = super::cargo()
+                // (Not `--offline`: a job has only what its own part needs.)
                 .args([
                     "tree",
-                    "--offline",
+                    "--locked",
                     "-e",
                     "normal,build,dev",
                     "-f",

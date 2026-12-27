@@ -53,6 +53,9 @@ pub fn git(dir: &Path, args: &[&str]) -> String {
             "core.autocrlf=false",
             "-c",
             "core.symlinks=true",
+            // Nobody waits for tidying in a repository of a few commits.
+            "-c",
+            "maintenance.auto=false",
         ])
         .args(args)
         .env(
@@ -237,7 +240,7 @@ impl Hub {
     pub fn repo(&self, name: &str, files: &[(&str, &[u8])]) -> PathBuf {
         let w = self.net.dir.path().join("work").join(name);
         std::fs::create_dir_all(&w).unwrap();
-        git(&w, &["init", "-q"]);
+        git(&w, &["init", "-q", "--template="]);
         put(&w, files);
         self.commit(name, "first");
         w
@@ -256,7 +259,8 @@ impl Hub {
         let bare = self.root.join(name);
         if !bare.exists() {
             std::fs::create_dir_all(&bare).unwrap();
-            git(&bare, &["init", "-q", "--bare"]);
+            git(&bare, &["init", "-q", "--bare", "--template="]);
+            git(&bare, &["config", "receive.autogc", "false"]);
         }
         git(
             &w,

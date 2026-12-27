@@ -23,6 +23,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::OnceLock;
 use unicode_normalization::UnicodeNormalization;
 
 mod opened;
@@ -567,8 +568,8 @@ pub struct Policy {
     /// The text it was read from.
     text: String,
     rules: Vec<Rule>,
-    never: GlobSet,
-    allow: GlobSet,
+    never: &'static GlobSet,
+    allow: &'static GlobSet,
 }
 
 fn set(globs: &[&str]) -> GlobSet {
@@ -589,6 +590,9 @@ fn set(globs: &[&str]) -> GlobSet {
 impl Policy {
     /// Parses policy text.
     pub fn parse(text: &str) -> Result<Policy, PolicyError> {
+        // The same for every text, and a command reads many.
+        static NEVER: OnceLock<GlobSet> = OnceLock::new();
+        static ALLOW: OnceLock<GlobSet> = OnceLock::new();
         let mut rules = Vec::new();
         for (i, raw) in text.lines().enumerate() {
             let line = raw.trim();
@@ -627,8 +631,8 @@ impl Policy {
         Ok(Policy {
             text: text.to_string(),
             rules,
-            never: set(HARD_NEVER),
-            allow: set(HARD_ALLOW),
+            never: NEVER.get_or_init(|| set(HARD_NEVER)),
+            allow: ALLOW.get_or_init(|| set(HARD_ALLOW)),
         })
     }
 

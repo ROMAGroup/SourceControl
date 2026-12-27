@@ -488,8 +488,11 @@ fn crowded(n: usize, same: bool) -> W {
 #[test]
 fn rr_12_unique_rules_per_branch_defeat_the_index() {
     let n = 150;
-    let same = crowded(n, true);
-    let uniq = crowded(n, false);
+    // Made side by side; what is timed comes after.
+    let (same, uniq) = std::thread::scope(|s| {
+        let uniq = s.spawn(|| crowded(n, false));
+        (crowded(n, true), uniq.join().unwrap())
+    });
     // Warm both indexes, then compare.
     evader(&same, "warm").unwrap();
     evader(&uniq, "warm").unwrap();

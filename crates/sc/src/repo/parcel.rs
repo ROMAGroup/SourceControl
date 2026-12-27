@@ -1104,58 +1104,78 @@ mod tests {
             .unwrap()
             .objects;
         assert!(all.len() > 15);
-        for net in [false, true] {
-            for (n, stop) in all.iter().enumerate() {
-                let dir = d.path().join(format!("{net}-{n}"));
-                let to = Repo::init_bare(&dir.join("to"), Some(from.id())).unwrap();
-                let parcel = Repo::parcel(&dir.join("parcel"), from.id(), &to).unwrap();
-                for id in &all {
-                    let mut o = parcel
-                        .incoming(id, fs::metadata(from.object_path(id)).unwrap().len())
-                        .unwrap();
-                    o.add(&fs::read(from.object_path(id)).unwrap()).unwrap();
-                    o.finish().unwrap();
-                }
-                let at = BTreeMap::from([("main".to_string(), tip.clone())]);
-                parcel.seal_parcel("main", &at).unwrap();
-                // One told to stop leaves nothing there either.
-                let told = std::sync::Arc::new(true.into());
-                let e = parcel.land_parcel(to.root(), "main", &by, told, None);
-                let RepoError::Io(e) = e.unwrap_err() else {
-                    panic!("something else")
-                };
-                assert_eq!(e.kind(), io::ErrorKind::Interrupted);
-                assert!(all.iter().all(|i| !to.object_path(i).is_file()));
-                let go = || match net {
-                    true => parcel.land_parcel(to.root(), "main", &by, Default::default(), None),
-                    false => from.push(to.root(), "main", &by, None, None),
-                };
-                fs::create_dir_all(to.object_path(stop).join("x")).unwrap();
-                go().unwrap_err();
-                assert!(to.branches().unwrap().is_empty());
-                let seen = Repo::open(to.root()).unwrap();
-                for id in all.iter().filter(|i| to.object_path(i).is_file()) {
-                    let beneath = match (seen.read_commit(id), seen.read_tree_node(id)) {
-                        (Ok(c), _) => c.parents.into_iter().chain([c.tree]).collect::<Vec<_>>(),
-                        (_, Ok(t)) => t.files.into_values().chain(t.dirs.into_values()).collect(),
-                        _ => continue,
-                    };
-                    for b in beneath {
-                        assert!(
-                            to.object_path(&b).is_file(),
-                            "{net}: {id} without {b}, stopped at {stop}"
-                        );
-                    }
-                }
-                fs::remove_dir_all(to.object_path(stop)).unwrap();
-                assert_eq!(go().unwrap().outcome, "created");
-                assert_eq!(Repo::open(to.root()).unwrap().fsck().unwrap(), [""; 0]);
-                let (n, bytes) = parcel.brought_into(&to).unwrap();
-                if net {
-                    let size = |i: &String| fs::metadata(to.object_path(i)).unwrap().len();
-                    assert_eq!((n, bytes), (all.len() as u64, all.iter().map(size).sum()));
+        // What came, as every case finds it: made once and copied.
+        let sent = d.path().join("sent");
+        let none = Repo::init_bare(&d.path().join("none"), Some(from.id())).unwrap();
+        let parcel = Repo::parcel(&sent, from.id(), &none).unwrap();
+        for id in &all {
+            let raw = fs::read(from.object_path(id)).unwrap();
+            let mut o = parcel.incoming(id, raw.len() as u64).unwrap();
+            o.add(&raw).unwrap();
+            o.finish().unwrap();
+        }
+        let at = BTreeMap::from([("main".to_string(), tip.clone())]);
+        parcel.seal_parcel("main", &at).unwrap();
+        fn copy(from: &Path, to: &Path) {
+            fs::create_dir_all(to).unwrap();
+            for e in fs::read_dir(from).unwrap() {
+                let e = e.unwrap();
+                let to = to.join(e.file_name());
+                match e.path().is_dir() {
+                    true => copy(&e.path(), &to),
+                    false => drop(fs::copy(e.path(), to).unwrap()),
                 }
             }
         }
+        let case = |net: bool, n: usize, stop: &String| {
+            let dir = d.path().join(format!("{net}-{n}"));
+            let to = Repo::init_bare(&dir.join("to"), Some(from.id())).unwrap();
+            copy(&sent, &dir.join("parcel"));
+            let parcel = Repo::parcel(&dir.join("parcel"), from.id(), &to).unwrap();
+            // One told to stop leaves nothing there either.
+            let told = std::sync::Arc::new(true.into());
+            let e = parcel.land_parcel(to.root(), "main", &by, told, None);
+            let RepoError::Io(e) = e.unwrap_err() else {
+                panic!("something else")
+            };
+            assert_eq!(e.kind(), io::ErrorKind::Interrupted);
+            assert!(all.iter().all(|i| !to.object_path(i).is_file()));
+            let go = || match net {
+                true => parcel.land_parcel(to.root(), "main", &by, Default::default(), None),
+                false => from.push(to.root(), "main", &by, None, None),
+            };
+            fs::create_dir_all(to.object_path(stop).join("x")).unwrap();
+            go().unwrap_err();
+            assert!(to.branches().unwrap().is_empty());
+            let seen = Repo::open(to.root()).unwrap();
+            for id in all.iter().filter(|i| to.object_path(i).is_file()) {
+                let beneath = match (seen.read_commit(id), seen.read_tree_node(id)) {
+                    (Ok(c), _) => c.parents.into_iter().chain([c.tree]).collect::<Vec<_>>(),
+                    (_, Ok(t)) => t.files.into_values().chain(t.dirs.into_values()).collect(),
+                    _ => continue,
+                };
+                for b in beneath {
+                    assert!(
+                        to.object_path(&b).is_file(),
+                        "{net}: {id} without {b}, stopped at {stop}"
+                    );
+                }
+            }
+            fs::remove_dir_all(to.object_path(stop)).unwrap();
+            assert_eq!(go().unwrap().outcome, "created");
+            assert_eq!(Repo::open(to.root()).unwrap().fsck().unwrap(), [""; 0]);
+            let (n, bytes) = parcel.brought_into(&to).unwrap();
+            if net {
+                let size = |i: &String| fs::metadata(to.object_path(i)).unwrap().len();
+                assert_eq!((n, bytes), (all.len() as u64, all.iter().map(size).sum()));
+            }
+        };
+        // A few at once: each has a repository of its own.
+        let cases: Vec<(bool, usize)> = (0..2 * all.len()).map(|k| (k % 2 == 1, k / 2)).collect();
+        std::thread::scope(|s| {
+            for part in cases.chunks(cases.len().div_ceil(4)) {
+                s.spawn(|| part.iter().for_each(|(net, n)| case(*net, *n, &all[*n])));
+            }
+        });
     }
 }

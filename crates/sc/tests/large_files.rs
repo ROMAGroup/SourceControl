@@ -453,39 +453,45 @@ fn a_padded_test_file_is_still_judged() {
             Ok(_) => vec![],
         }
     };
-    // Test code by its name, and a source file with a test in it.
-    for (policy, path) in [
-        ("public **\n", "tests/add.rs"),
-        ("private **\npublic .sc-*\n", "src/add.rs"),
-    ] {
-        for pad in [0, 9 * MIB, 33 * MIB] {
-            let e = env(policy);
-            e.put(path, test(full, 0));
-            e.commit();
-            e.put(path, test(gutted, pad));
+    let judged = &|policy: &str, path: &str, pad: usize| {
+        let e = env(policy);
+        e.put(path, test(full, 0));
+        e.commit();
+        e.put(path, test(gutted, pad));
+        let found = rules(e.commit_by(agent()));
+        let want = if pad > 32 * MIB {
+            "test-unreadable"
+        } else {
+            "assertions-removed"
+        };
+        assert!(
+            found.contains(&(path.into(), want.into())),
+            "{policy:?} {path} +{pad}: {found:?}"
+        );
+        // Honest work in a large file still goes through.
+        if pad == 9 * MIB {
+            e.put(path, test(full, pad));
+            assert_eq!(rules(e.commit_by(agent())), []);
+            e.put(path, format!("{}\0", test(full, pad)));
             let found = rules(e.commit_by(agent()));
-            let want = if pad > 32 * MIB {
-                "test-unreadable"
-            } else {
-                "assertions-removed"
-            };
             assert!(
-                found.contains(&(path.into(), want.into())),
-                "{policy:?} {path} +{pad}: {found:?}"
+                found.contains(&(path.into(), "test-unreadable".into())),
+                "{found:?}"
             );
-            // Honest work in a large file still goes through.
-            if pad == 9 * MIB {
-                e.put(path, test(full, pad));
-                assert_eq!(rules(e.commit_by(agent())), []);
-                e.put(path, format!("{}\0", test(full, pad)));
-                let found = rules(e.commit_by(agent()));
-                assert!(
-                    found.contains(&(path.into(), "test-unreadable".into())),
-                    "{found:?}"
-                );
+        }
+    };
+    // Test code by its name, and a source file with a test in it. Side by side:
+    // each in a folder of its own.
+    std::thread::scope(|s| {
+        for (policy, path) in [
+            ("public **\n", "tests/add.rs"),
+            ("private **\npublic .sc-*\n", "src/add.rs"),
+        ] {
+            for pad in [0, 9 * MIB, 33 * MIB] {
+                s.spawn(move || judged(policy, path, pad));
             }
         }
-    }
+    });
 }
 
 /// A deleted test counts as moved only when its exact bytes are elsewhere.

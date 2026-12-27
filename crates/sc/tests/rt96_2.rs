@@ -1,6 +1,8 @@
 //! Second review of #96, by a separate session. RV96_SECS and RV96_SEED steer rv96_23.
 #![cfg(unix)]
+mod beside;
 mod common;
+use beside::{pairs, side_by_side};
 use common::hub::{Hub, git, put};
 use common::{ok, text};
 use std::collections::{BTreeMap, BTreeSet};
@@ -247,40 +249,51 @@ fn rv96_23_random_updates_lose_nothing() {
 /// or left by whoever can write in the project.
 #[test]
 fn rv96_26_a_bad_ref_in_the_kept_copy_ends_every_pull() {
-    let mut bad = vec![];
-    for (what, body) in [
-        ("nothing", ""),
-        ("garbage", "xx\n"),
-        (
-            "an id nobody has",
-            "1111111111111111111111111111111111111111\n",
-        ),
-    ] {
-        for packed in [false, true] {
-            let hub = Hub::start();
-            hub.repo("ann/lib", &[("a.rs", b"a")]);
-            let top = hub.net.dir.path().to_path_buf();
-            ok(hub
-                .net
-                .sc(&top)
-                .args(["github", "clone", "ann/lib", "copy"]));
-            let d = top.join("copy");
-            let g = hub.kept().unwrap();
-            if packed {
-                let _ = fs::remove_file(g.join("refs/heads/github/main"));
-                fs::write(g.join("packed-refs"), format!("# pack-refs with: peeled fully-peeled sorted \n{} refs/heads/github/main\n", body.trim())).unwrap();
-            } else {
-                fs::write(g.join("refs/heads/github/main"), body).unwrap();
-            }
-            put(&work(&hub, "ann/lib"), &[("b.rs", b"b")]);
-            hub.commit("ann/lib", "two");
-            let one = run(hub.net.sc(&d).args(["github", "pull"]));
-            let two = run(hub.net.sc(&d).args(["github", "pull"]));
-            if two.0 != Some(0) || !d.join("b.rs").exists() {
-                bad.push(format!("{what}, packed {packed}: {one:?} {two:?}"));
-            }
+    let cases = pairs(
+        &[
+            ("nothing", ""),
+            ("garbage", "xx\n"),
+            (
+                "an id nobody has",
+                "1111111111111111111111111111111111111111\n",
+            ),
+        ],
+        &[false, true],
+    );
+    let bad = side_by_side(cases, |((what, body), packed)| {
+        let mut bad = vec![];
+        let hub = Hub::start();
+        hub.repo("ann/lib", &[("a.rs", b"a")]);
+        let top = hub.net.dir.path().to_path_buf();
+        ok(hub
+            .net
+            .sc(&top)
+            .args(["github", "clone", "ann/lib", "copy"]));
+        let d = top.join("copy");
+        let g = hub.kept().unwrap();
+        if packed {
+            let _ = fs::remove_file(g.join("refs/heads/github/main"));
+            fs::write(
+                g.join("packed-refs"),
+                format!(
+                    "# pack-refs with: peeled fully-peeled sorted \n{} refs/heads/github/main\n",
+                    body.trim()
+                ),
+            )
+            .unwrap();
+        } else {
+            fs::write(g.join("refs/heads/github/main"), body).unwrap();
         }
-    }
+        put(&work(&hub, "ann/lib"), &[("b.rs", b"b")]);
+        hub.commit("ann/lib", "two");
+        let one = run(hub.net.sc(&d).args(["github", "pull"]));
+        let two = run(hub.net.sc(&d).args(["github", "pull"]));
+        if two.0 != Some(0) || !d.join("b.rs").exists() {
+            bad.push(format!("{what}, packed {packed}: {one:?} {two:?}"));
+        }
+        bad
+    })
+    .concat();
     assert!(bad.is_empty(), "{bad:#?}");
 }
 

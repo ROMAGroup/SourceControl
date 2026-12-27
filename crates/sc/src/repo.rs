@@ -1006,8 +1006,9 @@ fn new_records(have: &str, text: &str) -> String {
 
 pub(crate) fn is_id(s: &str) -> bool {
     s.len() == 64
-        && s.bytes()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        && s.as_bytes()
+            .iter()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// Checks a branch name: letters, digits, `.`, `_`, `-`, `/` between parts.
@@ -1039,7 +1040,7 @@ pub(crate) fn check_stored_path(p: &str) -> Result<()> {
     let bad = p.is_empty()
         || p.len() > 4096
         || p.starts_with('/')
-        || p.chars().any(unstorable_char)
+        || has_unstorable(p)
         || p.split('/').any(bad_component);
     if bad {
         Err(RepoError::Corrupt(format!("unsafe path in tree: {p:?}")))
@@ -1050,7 +1051,7 @@ pub(crate) fn check_stored_path(p: &str) -> Result<()> {
 
 /// [`bad_component`] plus the characters no stored name may contain.
 fn bad_name(c: &str) -> bool {
-    bad_component(c) || c.len() > 255 || c.chars().any(unstorable_char)
+    bad_component(c) || c.len() > 255 || has_unstorable(c)
 }
 
 /// A character no stored path holds anywhere: `\`, `:`, and control and
@@ -1059,6 +1060,15 @@ fn bad_name(c: &str) -> bool {
 /// character is read for what it can really match (red team of #68).
 pub(crate) fn unstorable_char(c: char) -> bool {
     c == '\\' || c == ':' || c.is_control() || crate::text::is_format_char(c)
+}
+
+/// Whether one of them is in `s`. Asked about every path of every tree, and
+/// nearly all are plain ASCII, where few bytes are such a character.
+fn has_unstorable(s: &str) -> bool {
+    if s.is_ascii() {
+        return (s.as_bytes().iter()).any(|b| matches!(b, b'\\' | b':' | 0..=0x1f | 0x7f));
+    }
+    s.chars().any(unstorable_char)
 }
 
 /// A path part that is unsafe or would mean something else on some OS:
@@ -1071,20 +1081,21 @@ pub(crate) fn bad_component(c: &str) -> bool {
     if c.is_empty() || c == "." || c == ".." || c.ends_with('.') || c.ends_with(' ') {
         return true;
     }
-    let lower = c.to_ascii_lowercase();
-    if lower == DIR || lower == ".git" {
+    if c.eq_ignore_ascii_case(DIR) || c.eq_ignore_ascii_case(".git") {
         return true;
     }
     // Windows 8.3 short names (`GIT~1` is `.git`) (RT-H3b).
-    let b = lower.as_bytes();
-    if b.windows(2).any(|w| w[0] == b'~' && w[1].is_ascii_digit()) {
+    let b = c.as_bytes();
+    if b.contains(&b'~') && b.windows(2).any(|w| w[0] == b'~' && w[1].is_ascii_digit()) {
         return true;
     }
-    let stem = lower.split('.').next().unwrap_or("");
-    matches!(stem, "con" | "prn" | "aux" | "nul")
-        || ((stem.starts_with("com") || stem.starts_with("lpt"))
-            && stem.len() == 4
-            && stem.as_bytes()[3].is_ascii_digit())
+    let stem = &b[..c.find('.').unwrap_or(b.len())];
+    let is = |names: &[&str], s: &[u8]| names.iter().any(|n| s.eq_ignore_ascii_case(n.as_bytes()));
+    match stem.len() {
+        3 => is(&["con", "prn", "aux", "nul"], stem),
+        4 => stem[3].is_ascii_digit() && is(&["com", "lpt"], &stem[..3]),
+        _ => false,
+    }
 }
 
 fn blob_name(repo_id: &str, hash: &str) -> String {
@@ -2173,6 +2184,14 @@ impl Repo {
         Ok(c)
     }
 
+    /// Its parents, without a copy of all it says: walks ask for nothing else.
+    fn parents_of(&self, id: &str) -> Result<Vec<String>> {
+        if let Some(c) = self.commits.lock().expect("cache lock").get(id) {
+            return Ok(c.parents.clone());
+        }
+        Ok(self.read_commit(id)?.parents)
+    }
+
     fn read_commit_uncached(&self, id: &str) -> Result<Commit> {
         let raw = self.get_object("commit", id)?;
         let c: Commit = serde_json::from_slice(&raw)
@@ -2192,8 +2211,13 @@ impl Repo {
     }
 
     fn read_tree_node(&self, id: &str) -> Result<Tree> {
+        Ok((*self.tree_node(id)?).clone())
+    }
+
+    /// The same, not copied.
+    fn tree_node(&self, id: &str) -> Result<std::sync::Arc<Tree>> {
         if let Some(t) = self.nodes.lock().expect("cache lock").get(id) {
-            return Ok((**t).clone());
+            return Ok(t.clone());
         }
         let raw = self.get_object("tree", id)?;
         let t: Tree = serde_json::from_slice(&raw)
@@ -2201,23 +2225,48 @@ impl Repo {
         if t.files.values().chain(t.dirs.values()).any(|b| !is_id(b)) {
             return Err(RepoError::Corrupt(format!("tree {id}: bad object id")));
         }
-        self.nodes.lock().expect("cache lock").insert(
-            id.to_string(),
-            std::sync::Arc::new(t.clone()),
-            t.files.len() + t.dirs.len(),
-        );
+        let names = t.files.len() + t.dirs.len();
+        let t = std::sync::Arc::new(t);
+        self.nodes
+            .lock()
+            .expect("cache lock")
+            .insert(id.to_string(), t.clone(), names);
         Ok(t)
     }
 
     /// Reads a whole tree as path to blob id, checking every path.
     fn read_tree(&self, id: &str) -> Result<BTreeMap<String, String>> {
-        let mut out = BTreeMap::new();
-        self.read_tree_into(id, "", 0, &mut out)?;
-        for p in out.keys() {
+        Ok(self.list_tree(id)?.into_iter().collect())
+    }
+
+    /// [`Repo::read_tree`], in the order of the paths. What is known of its
+    /// directories ([`Repo::is_sound`]) saves looking at each path.
+    fn list_tree(&self, id: &str) -> Result<Vec<(String, String)>> {
+        match self.is_sound(id) {
+            true => self.list_paths(id),
+            false => self.list_checked(id),
+        }
+    }
+
+    /// [`Repo::read_tree`], from the paths alone: it says what is wrong.
+    fn list_checked(&self, id: &str) -> Result<Vec<(String, String)>> {
+        let out = self.list_paths(id)?;
+        for (p, _) in &out {
             check_stored_path(p)?;
         }
-        check_checkout_paths(&format!("tree {id}"), out.keys(), false)
+        check_checkout_paths(&format!("tree {id}"), out.iter().map(|(p, _)| p), false)
             .map_err(RepoError::Corrupt)?;
+        Ok(out)
+    }
+
+    fn list_paths(&self, id: &str) -> Result<Vec<(String, String)>> {
+        let mut out = Vec::new();
+        self.read_tree_into(id, "", 0, &mut out)?;
+        // Each directory's are in order already.
+        out.sort();
+        if out.windows(2).any(|w| w[0].0 == w[1].0) {
+            return Err(RepoError::Corrupt(format!("tree {id}: duplicate path")));
+        }
         Ok(out)
     }
 
@@ -2226,28 +2275,26 @@ impl Repo {
         id: &str,
         prefix: &str,
         depth: usize,
-        out: &mut BTreeMap<String, String>,
+        out: &mut Vec<(String, String)>,
     ) -> Result<()> {
         if depth > MAX_DEPTH {
             return Err(RepoError::Corrupt(format!("tree {id}: nested too deeply")));
         }
-        let t = self.read_tree_node(id)?;
-        for (name, blob) in t.files {
+        let t = self.tree_node(id)?;
+        for (name, blob) in &t.files {
             // A name is one path part, except in format-1 flat trees (which
             // have no `dirs`); a `/` inside a nested tree is refused.
             if name.contains('/') && (depth > 0 || !t.dirs.is_empty()) {
                 return Err(RepoError::Corrupt(format!("tree {id}: bad name {name:?}")));
             }
-            if out.insert(format!("{prefix}{name}"), blob).is_some() {
-                return Err(RepoError::Corrupt(format!("tree {id}: duplicate path")));
-            }
+            out.push(([prefix, name].concat(), blob.clone()));
         }
-        for (name, sub) in t.dirs {
+        for (name, sub) in &t.dirs {
             if name.contains('/') {
                 return Err(RepoError::Corrupt(format!("tree {id}: bad name {name:?}")));
             }
             let before = out.len();
-            self.read_tree_into(&sub, &format!("{prefix}{name}/"), depth + 1, out)?;
+            self.read_tree_into(sub, &format!("{prefix}{name}/"), depth + 1, out)?;
             if out.len() == before {
                 return Err(RepoError::Corrupt(format!("tree {id}: empty directory")));
             }
@@ -2520,7 +2567,7 @@ impl Repo {
             return Ok(s.clone());
         }
         let s: Snapshot = self
-            .read_tree(&c.tree)?
+            .list_tree(&c.tree)?
             .into_iter()
             .map(|(p, id)| {
                 (
@@ -3861,7 +3908,7 @@ impl Repo {
     fn base_when_landed(&self, into_tip: &str, commit: &str) -> Result<Option<String>> {
         let mut at = into_tip.to_string();
         loop {
-            let parents = self.read_commit(&at)?.parents;
+            let parents = self.parents_of(&at)?;
             if at == commit {
                 return Ok(parents.first().cloned());
             }
@@ -3880,7 +3927,7 @@ impl Repo {
         let mut q = VecDeque::from([start.to_string()]);
         while let Some(id) = q.pop_front() {
             if seen.insert(id.clone()) {
-                q.extend(self.read_commit(&id)?.parents);
+                q.extend(self.parents_of(&id)?);
             }
         }
         Ok(seen)
@@ -3902,11 +3949,11 @@ impl Repo {
         let mut below: HashSet<String> = HashSet::new();
         let mut q: VecDeque<String> = VecDeque::new();
         for c in &common {
-            q.extend(self.read_commit(c)?.parents);
+            q.extend(self.parents_of(c)?);
         }
         while let Some(id) = q.pop_front() {
             if below.insert(id.clone()) {
-                q.extend(self.read_commit(&id)?.parents);
+                q.extend(self.parents_of(&id)?);
             }
         }
         let best: Vec<&String> = common.into_iter().filter(|c| !below.contains(*c)).collect();
@@ -5679,7 +5726,7 @@ impl Repo {
                     path.push(c);
                     break true;
                 }
-                let next = self.read_commit(&c)?.parents.into_iter().next();
+                let next = self.parents_of(&c)?.into_iter().next();
                 path.push(c);
                 cur = next;
             };
@@ -6811,7 +6858,7 @@ impl Repo {
         let mut cur = Some(tip.to_string());
         while cur.as_deref() != Some(at) {
             match cur {
-                Some(c) => cur = self.read_commit(&c)?.parents.into_iter().next(),
+                Some(c) => cur = self.parents_of(&c)?.into_iter().next(),
                 None => return Ok(false),
             }
         }
@@ -6837,7 +6884,7 @@ impl Repo {
                     found = true;
                     break;
                 }
-                cur = self.read_commit(&c)?.parents.into_iter().next();
+                cur = self.parents_of(&c)?.into_iter().next();
             }
             if !found {
                 continue;
@@ -8340,6 +8387,18 @@ pub(crate) fn check_checkout_paths<'a>(
     fold_dirs: bool,
 ) -> std::result::Result<(), String> {
     let paths: Vec<&String> = paths.into_iter().collect();
+    match fold_dirs && go_together(&paths) {
+        true => Ok(()),
+        false => check_together(what, &paths, fold_dirs),
+    }
+}
+
+/// [`check_checkout_paths`], with words for what is wrong.
+fn check_together(
+    what: &str,
+    paths: &[&String],
+    fold_dirs: bool,
+) -> std::result::Result<(), String> {
     // New commits also fold Unicode normalisation (macOS treats NFC and NFD
     // spellings of `café` as one name, RA-5). Reading history keeps the old
     // case-only fold so trees an older build accepted stay readable.
@@ -8351,7 +8410,7 @@ pub(crate) fn check_checkout_paths<'a>(
         }
     };
     let mut folded: HashSet<String> = HashSet::with_capacity(paths.len());
-    for p in &paths {
+    for p in paths {
         // Characters Windows cannot use in a name: a tree holding one cannot
         // be checked out there. New data only, like the folds above.
         if fold_dirs && p.contains(WINDOWS_FORBIDDEN) {
@@ -8403,6 +8462,43 @@ pub(crate) fn check_checkout_paths<'a>(
         }
     }
     Ok(())
+}
+
+/// Whether [`check_checkout_paths`] surely finds nothing in new paths. One
+/// sort tells it, which takes no time where they come in order; what is wrong
+/// is for the long way to say.
+fn go_together(paths: &[&String]) -> bool {
+    // As a string to sort: `/` before every other character.
+    let key = |s: &str| {
+        let (mut k, mut from) = (s.as_bytes().to_vec(), 0);
+        while let Some(i) = s[from..].find('/') {
+            k[from + i] = 0;
+            from += i + 1;
+        }
+        k
+    };
+    let apart = |mut all: Vec<Vec<u8>>| {
+        all.sort();
+        all.windows(2).all(|w| {
+            let (a, b) = (&w[0], &w[1]);
+            // Equal, or `b` is inside `a`.
+            !(b.get(a.len()).is_none_or(|c| *c == 0) && b.starts_with(a))
+        })
+    };
+    let mut folds = Vec::with_capacity(paths.len());
+    let mut same = true;
+    for p in paths {
+        let b = p.as_bytes();
+        if WINDOWS_FORBIDDEN.iter().any(|c| b.contains(&(*c as u8)))
+            || (!p.is_ascii() && p.split('/').any(superscript_device))
+        {
+            return false;
+        }
+        let f = fold_name(p);
+        same &= f == **p;
+        folds.push(key(&f));
+    }
+    apart(folds) && (same || apart(paths.iter().map(|p| key(p)).collect()))
 }
 
 /// [`check_checkout_paths`] for a tree that replaces the trees in
@@ -9013,7 +9109,7 @@ impl Repo {
         let mut todo = vec![tip.to_string()];
         while let Some(id) = todo.pop() {
             if !to.has_object(&id) && seen.insert(id.clone()) {
-                todo.extend(self.read_commit(&id)?.parents);
+                todo.extend(self.parents_of(&id)?);
                 new.push(id);
             }
         }
@@ -9170,6 +9266,13 @@ impl Repo {
                 let today = (now() / 86_400) as i64;
                 let frozen = gov.frozen(branch, today).is_some();
                 if gov.hold || gov.is_protected_branch(branch) || frozen {
+                    // A line of first parents that comes to `old` stands on
+                    // it all the way: asked once, not at every commit of it.
+                    let mut end = Some(tip.to_string());
+                    while let Some(c) = end.take_if(|c| c != old) {
+                        end = self.parents_of(&c)?.into_iter().next();
+                    }
+                    let straight = end.is_some();
                     // Walk what would land, newest first, along first parents.
                     let mut cur = tip.to_string();
                     while cur != *old {
@@ -9188,7 +9291,7 @@ impl Repo {
                                 "the remote refuses this history: {branch} is protected and must continue from its current commit"
                             ))
                         })?;
-                        if cur != *old && !self.is_ancestor(old, &cur)? {
+                        if !straight && cur != *old && !self.is_ancestor(old, &cur)? {
                             return Err(RepoError::Governance(format!(
                                 "the remote refuses this history: {branch} is protected and its own line of commits must continue from its current commit"
                             )));
@@ -10203,7 +10306,112 @@ mod own_tests {
 
 #[cfg(test)]
 mod checkout_paths_tests {
-    use super::check_checkout_paths;
+    use super::{
+        bad_component, check_checkout_paths, check_together, go_together, has_unstorable, is_id,
+        unstorable_char,
+    };
+    use std::collections::BTreeSet;
+
+    /// A number below `n`; the same ones every run.
+    fn dice(mut seed: u64) -> impl FnMut(usize) -> usize {
+        move |n| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 33) as usize % n
+        }
+    }
+
+    /// The short way finds nothing exactly where the long one does.
+    #[test]
+    fn paths_go_together_where_the_long_way_says_so() {
+        let mut next = dice(5);
+        let names = [
+            "a",
+            "A",
+            "b",
+            "a.b",
+            "a-b",
+            "a b",
+            "ab",
+            "\u{e9}",
+            "e\u{301}",
+            "\u{c9}",
+            "\u{df}",
+            "ss",
+            "SS",
+            "x",
+            "y",
+            "z",
+            "com\u{b9}",
+            "q?",
+            "a\0",
+            "\0",
+            "c",
+            "d",
+            "e",
+            "f",
+        ];
+        let mut said = [0, 0];
+        for _ in 0..20_000 {
+            // Mostly good ones: a list with a bad one in it says only that.
+            let most = if next(3) == 0 { names.len() } else { 15 };
+            let paths: BTreeSet<String> = (0..2 + next(5))
+                .map(|_| {
+                    let parts: Vec<&str> = (0..1 + next(3)).map(|_| names[next(most)]).collect();
+                    parts.join("/")
+                })
+                .collect();
+            let paths: Vec<&String> = paths.iter().collect();
+            let long = check_together("t", &paths, true);
+            let short = go_together(&paths);
+            // Only a zero byte in a name may send it the long way for nothing.
+            let odd = paths.iter().any(|p| p.contains('\0'));
+            assert!(
+                short == long.is_ok() || (!short && odd),
+                "{paths:?} {long:?}"
+            );
+            said[usize::from(short)] += 1;
+        }
+        assert!(said.iter().all(|n| *n > 3000), "{said:?}");
+    }
+
+    /// A name is judged as when each of its characters is asked about.
+    #[test]
+    fn a_name_is_good_or_bad_as_letter_by_letter() {
+        let slow = |c: &str| {
+            let lower = c.to_ascii_lowercase();
+            let stem = lower.split('.').next().unwrap_or("");
+            let w: Vec<char> = lower.chars().collect();
+            c.is_empty()
+                || matches!(&*lower, "." | ".." | ".sc" | ".git")
+                || c.ends_with(['.', ' '])
+                || w.windows(2).any(|w| w[0] == '~' && w[1].is_ascii_digit())
+                || ["con", "prn", "aux", "nul"].contains(&stem)
+                || (0..10).any(|n| stem == format!("com{n}") || stem == format!("lpt{n}"))
+        };
+        let mut next = dice(9);
+        let parts = [
+            "con", "CoN", "prn", "aux", "NUL", "com", "Lpt", "1", "9", "0", ".", ".", " ", "~",
+            ".git", ".Sc", "a", "B", "\u{e9}", "\u{b9}", "\\", ":", "\n", "\u{7f}", "\u{85}",
+            "\u{ad}", "\u{202e}",
+        ];
+        let mut said = [0, 0];
+        for _ in 0..50_000 {
+            let c: String = (0..next(5)).map(|_| parts[next(parts.len())]).collect();
+            assert_eq!(bad_component(&c), slow(&c), "{c:?}");
+            assert_eq!(has_unstorable(&c), c.chars().any(unstorable_char), "{c:?}");
+            said[usize::from(bad_component(&c))] += 1;
+        }
+        assert!(said.iter().all(|n| *n > 5000), "{said:?}");
+        for b in 0..=255u8 {
+            for s in [
+                char::from(b).to_string(),
+                char::from(b).to_string().repeat(64),
+            ] {
+                let hex = s.len() == 64 && "0123456789abcdef".contains(char::from(b));
+                assert_eq!(is_id(&s), hex, "{s:?}");
+            }
+        }
+    }
 
     fn check(list: &[&str], fold: bool) -> Result<(), String> {
         let l: Vec<String> = list.iter().map(|s| s.to_string()).collect();

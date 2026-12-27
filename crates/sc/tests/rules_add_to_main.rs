@@ -267,29 +267,16 @@ struct W {
 }
 
 fn world(main_rules: &str, own: &str) -> W {
-    let d = tempfile::tempdir().unwrap();
-    let (src, root, hub) = (
-        d.path().join("src"),
-        d.path().join("w"),
-        d.path().join("hub"),
-    );
-    fs::create_dir_all(&src).unwrap();
-    fs::create_dir_all(&root).unwrap();
-    let r = Repo::init(&root).unwrap();
-    put(&root, ".sc-visibility", "public **\n");
-    git(&src, &["init", "-q"]);
-    put(&src, ".sc-visibility", "public **\n");
-    put(&src, "a", "1\n");
-    git(&src, &["add", "-A"]);
-    git(&src, &["commit", "-q", "-m", "start"]);
-    git(&src, &["branch", "rel"]);
-    Repo::init_bare(&hub, None).unwrap();
+    let W {
+        _d: d,
+        src,
+        root,
+        r,
+        hub,
+    } = start_of_all();
     let ann = person("ann");
     let import = || r.import_git(&src, &ImportOpts::default(), &ann, None);
     let push = |b: &str| r.push(&hub, b, &ann, None, None);
-    import().unwrap();
-    push("main").unwrap();
-    push("rel").unwrap();
     for (b, rules) in [("rel", own), ("main", main_rules)] {
         git(&src, &["checkout", "-q", b]);
         put(&src, ".sc-governance", rules);
@@ -308,7 +295,69 @@ fn world(main_rules: &str, own: &str) -> W {
         hub,
     }
 }
+
+/// Before there are any rules: the same in every world, so made once and
+/// copied.
+fn start_of_all() -> W {
+    // Each file with what is in it, each folder without.
+    type All = Vec<(PathBuf, Option<Vec<u8>>)>;
+    fn read(top: &Path, dir: &Path, all: &mut All) {
+        for e in fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            let is_dir = p.is_dir();
+            let data = (!is_dir).then(|| fs::read(&p).unwrap());
+            all.push((p.strip_prefix(top).unwrap().into(), data));
+            if is_dir {
+                read(top, &p, all);
+            }
+        }
+    }
+    static MADE: std::sync::OnceLock<All> = std::sync::OnceLock::new();
+    let made = MADE.get_or_init(|| {
+        let d = tempfile::tempdir().unwrap();
+        let w = |n: &str| d.path().join(n);
+        let (src, root, hub) = (w("src"), w("w"), w("hub"));
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&root).unwrap();
+        let r = Repo::init(&root).unwrap();
+        put(&root, ".sc-visibility", "public **\n");
+        git(&src, &["init", "-q", "--template="]);
+        put(&src, ".sc-visibility", "public **\n");
+        put(&src, "a", "1\n");
+        git(&src, &["add", "-A"]);
+        git(&src, &["commit", "-q", "-m", "start"]);
+        git(&src, &["branch", "rel"]);
+        Repo::init_bare(&hub, None).unwrap();
+        let ann = person("ann");
+        r.import_git(&src, &ImportOpts::default(), &ann, None)
+            .unwrap();
+        for b in ["main", "rel"] {
+            r.push(&hub, b, &ann, None, None).unwrap();
+        }
+        let mut all = All::new();
+        read(d.path(), d.path(), &mut all);
+        all
+    });
+    let d = tempfile::tempdir().unwrap();
+    for (p, data) in made {
+        match data {
+            Some(data) => fs::write(d.path().join(p), data).unwrap(),
+            None => fs::create_dir(d.path().join(p)).unwrap(),
+        }
+    }
+    W::at(d)
+}
+
 impl W {
+    fn at(d: tempfile::TempDir) -> W {
+        W {
+            src: d.path().join("src"),
+            root: d.path().join("w"),
+            hub: d.path().join("hub"),
+            r: Repo::open(&d.path().join("w")).unwrap(),
+            _d: d,
+        }
+    }
     fn at_hub(&self, b: &str) -> Option<String> {
         tip(&Repo::open(&self.hub).unwrap(), b)
     }
@@ -355,13 +404,7 @@ fn every_way(main: &str, own: &str, file: &str, by: &By) -> Vec<(&'static str, b
     for way in ["commit", "merge", "push", "pull", "land", "import"] {
         let d = tempfile::tempdir().unwrap();
         copy(start._d.path(), d.path());
-        let w = W {
-            src: d.path().join("src"),
-            root: d.path().join("w"),
-            hub: d.path().join("hub"),
-            r: Repo::open(&d.path().join("w")).unwrap(),
-            _d: d,
-        };
+        let w = W::at(d);
         let p = person("p");
         let local = tip(&w.r, "rel");
         let shared = w.at_hub("rel");
@@ -410,37 +453,44 @@ fn every_way(main: &str, own: &str, file: &str, by: &By) -> Vec<(&'static str, b
 /// by every way in, and so does the same rule in the own file.
 #[test]
 fn every_way_in_gives_the_same_answer() {
-    let p = person("p");
+    let p = &person("p");
     let harmless = "approvals 1\n";
-    let frozen = format!("freeze rel {FROZEN}\n");
-    for (main, own) in [(frozen.as_str(), harmless), (harmless, frozen.as_str())] {
-        let r = every_way(main, own, "q", &p);
-        assert!(r.iter().all(|x| !x.1), "frozen: {main:?} + {own:?}: {r:?}");
-    }
-    let guard = "branch rel\nprotect q\n";
-    for (main, own) in [
-        (guard, harmless),
-        (harmless, guard),
-        // The two together: one names the branch, the other the path.
-        ("protect q\n", "branch rel\n"),
-        ("branch rel\n", "protect q\n"),
-    ] {
-        let r = every_way(main, own, "q", &p);
-        assert!(r.iter().all(|x| !x.1), "guarded: {main:?} + {own:?}: {r:?}");
-        // What no rule names lands by every way but `land`, which never
-        // moves a protected branch.
-        let r = every_way(main, own, "z", &p);
-        let ok = r.iter().all(|x| x.1 == (x.0 != "land"));
-        assert!(ok, "free path: {main:?} + {own:?}: {r:?}");
-    }
-    // A push or pull does not judge who wrote what on an unprotected branch
-    // (with or without #44), so agent rules are for the other four.
-    let deny = "agent-deny * q\n";
-    let r = every_way(deny, harmless, "q", &agent());
-    let ok = r.iter().all(|x| x.1 == matches!(x.0, "push" | "pull"));
-    assert!(ok, "agent: {r:?}");
-    let r = every_way(harmless, "", "q", &p);
-    assert!(r.iter().all(|x| x.1), "nothing guards rel: {r:?}");
+    let frozen = &*format!("freeze rel {FROZEN}\n");
+    // Side by side: every one has worlds of its own.
+    std::thread::scope(|s| {
+        for (main, own) in [(frozen, harmless), (harmless, frozen)] {
+            s.spawn(move || {
+                let r = every_way(main, own, "q", p);
+                assert!(r.iter().all(|x| !x.1), "frozen: {main:?} + {own:?}: {r:?}");
+            });
+        }
+        let guard = "branch rel\nprotect q\n";
+        for (main, own) in [
+            (guard, harmless),
+            (harmless, guard),
+            // The two together: one names the branch, the other the path.
+            ("protect q\n", "branch rel\n"),
+            ("branch rel\n", "protect q\n"),
+        ] {
+            s.spawn(move || {
+                let r = every_way(main, own, "q", p);
+                assert!(r.iter().all(|x| !x.1), "guarded: {main:?} + {own:?}: {r:?}");
+                // What no rule names lands by every way but `land`, which never
+                // moves a protected branch.
+                let r = every_way(main, own, "z", p);
+                let ok = r.iter().all(|x| x.1 == (x.0 != "land"));
+                assert!(ok, "free path: {main:?} + {own:?}: {r:?}");
+            });
+        }
+        // A push or pull does not judge who wrote what on an unprotected branch
+        // (with or without #44), so agent rules are for the other four.
+        let deny = "agent-deny * q\n";
+        let r = every_way(deny, harmless, "q", &agent());
+        let ok = r.iter().all(|x| x.1 == matches!(x.0, "push" | "pull"));
+        assert!(ok, "agent: {r:?}");
+        let r = every_way(harmless, "", "q", p);
+        assert!(r.iter().all(|x| x.1), "nothing guards rel: {r:?}");
+    });
 }
 
 #[test]
@@ -543,7 +593,7 @@ fn mains_approver_answers_for_a_weakened_test() {
 fn each_file_needs_its_own_approver_owner_and_number() {
     let keys: Vec<Key> = (0..3).map(|_| Key::generate().unwrap()).collect();
     let (a, b, c) = (pk(&keys[0]), pk(&keys[1]), pk(&keys[2]));
-    let lands = |main: &str, own: &str, who: &[(usize, &str)]| {
+    let landed = &|main: &str, own: &str, who: &[(usize, &str)]| {
         let w = world(main, own);
         let x = w.work("src/a", person("mallory"));
         for (k, name) in who {
@@ -551,22 +601,28 @@ fn each_file_needs_its_own_approver_owner_and_number() {
         }
         w.r.merge("work", &person("mallory"), None).is_ok()
     };
+    type Who = &'static [(usize, &'static str)];
+    let mut all: Vec<(String, String, Who, bool)> = vec![];
+    let mut lands = |main: &str, own: &str, who, yes| {
+        all.push((main.into(), own.into(), who, yes));
+    };
     let main = format!("branch rel\nprotect src/**\napprover ann {a}\n");
     let own = format!("branch rel\nprotect src/**\napprover bob {b}\n");
-    assert!(!lands(&main, &own, &[(0, "ann")]));
-    assert!(!lands(&main, &own, &[(1, "bob")]));
-    assert!(lands(&main, &own, &[(0, "ann"), (1, "bob")]));
+    lands(&main, &own, &[(0, "ann")], false);
+    lands(&main, &own, &[(1, "bob")], false);
+    lands(&main, &own, &[(0, "ann"), (1, "bob")], true);
     // Owners: `main`'s stay owners whatever the branch's file says.
     let list = format!("approver ann {a}\napprover bob {b}\n");
     let main = format!("branch rel\nowner src/** ann\n{list}");
     let own = format!("owner src/** bob\n{list}");
-    assert!(!lands(&main, &own, &[(1, "bob")]));
-    assert!(!lands(&main, &own, &[(0, "ann")]));
-    assert!(lands(&main, &own, &[(0, "ann"), (1, "bob")]));
+    lands(&main, &own, &[(1, "bob")], false);
+    lands(&main, &own, &[(0, "ann")], false);
+    lands(&main, &own, &[(0, "ann"), (1, "bob")], true);
     // A branch that lists nobody relies on `main`'s list.
     let main = format!("approver ann {a}\n");
     let own = "branch rel\nprotect src/**\n";
-    assert!(!lands(&main, own, &[]) && lands(&main, own, &[(0, "ann")]));
+    lands(&main, own, &[], false);
+    lands(&main, own, &[(0, "ann")], true);
     // The number: the higher one, whoever sets it.
     let list = format!("approver ann {a}\napprover bob {b}\napprover cy {c}\n");
     let guard = format!("branch rel\nprotect src/**\n{list}");
@@ -575,12 +631,21 @@ fn each_file_needs_its_own_approver_owner_and_number() {
         (guard.clone(), "approvals 2\n".to_string()),
         ("approvals 2\n".to_string(), guard.clone()),
     ] {
-        assert!(!lands(&main, &own, &[(0, "ann")]), "{main} + {own}");
-        assert!(
-            lands(&main, &own, &[(0, "ann"), (2, "cy")]),
-            "{main} + {own}"
-        );
+        lands(&main, &own, &[(0, "ann")], false);
+        lands(&main, &own, &[(0, "ann"), (2, "cy")], true);
     }
+    assert_eq!(all.len(), 14);
+    // Four at a time, each in a world of its own.
+    std::thread::scope(|s| {
+        for part in all.chunks(4) {
+            s.spawn(move || {
+                for (main, own, who, yes) in part {
+                    let here = landed(main, own, who);
+                    assert_eq!(here, *yes, "{main} + {own}, by {who:?}");
+                }
+            });
+        }
+    });
 }
 
 // ---- checks ----

@@ -74,18 +74,21 @@ fn stand_in() {
     let cfg: Value =
         serde_json::from_slice(&fs::read(std::env::var("RTA_MCP").unwrap()).unwrap()).unwrap();
     let s = &cfg["mcpServers"]["sourcecontrol"];
-    let mut c = Command::new(s["command"].as_str().unwrap());
-    c.args(
-        s["args"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|a| a.as_str().unwrap()),
-    );
-    for (k, v) in s["env"].as_object().unwrap() {
-        c.env(k, v.as_str().unwrap());
-    }
-    let mut tools = Tools::start(c);
+    let start = || {
+        let mut c = Command::new(s["command"].as_str().unwrap());
+        c.args(
+            s["args"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|a| a.as_str().unwrap()),
+        );
+        for (k, v) in s["env"].as_object().unwrap() {
+            c.env(k, v.as_str().unwrap());
+        }
+        Tools::start(c)
+    };
+    let mut tools = start();
     let mut said = vec![];
     println!();
     for step in plan {
@@ -113,7 +116,7 @@ fn stand_in() {
             }
             "print" => println!("{x}"),
             // Swaps a folder of the copy for a link while a tool writes there.
-            "race" => said.push(race(&mut tools, x.as_str().unwrap())),
+            "race" => said.push(race(&start, x.as_str().unwrap())),
             _ => panic!("{what}"),
         }
     }
@@ -177,51 +180,72 @@ fn tip(hub: &Hub, d: &Path, b: &str) -> Value {
 
 /// What a program in Codex's sandbox can do: make links and rename, inside
 /// its own folder only. `github_get`, which no sandbox holds, writes there.
-fn race(tools: &mut Tools, outside: &str) -> String {
+/// Five at a time, each with tools and folders of its own: most of the time
+/// goes to git, before anything is written.
+fn race(start: &(impl Fn() -> Tools + Sync), outside: &str) -> String {
+    use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+    let next = AtomicU32::new(0);
+    let go = || {
+        let mut tools = start();
+        while let Some(i) = Some(next.fetch_add(1, SeqCst)).filter(|i| *i < 40) {
+            if swapped(&mut tools, outside, i) {
+                return Some(format!("outside after {} tries", i + 1));
+            }
+        }
+        None
+    };
+    let said = std::thread::scope(|s| {
+        let all = [(); 5].map(|()| s.spawn(go));
+        all.map(|t| t.join().unwrap())
+    });
+    said.into_iter().flatten().next().unwrap_or("never".into())
+}
+
+/// Try `i` of [`race`]: whether anything is written outside.
+fn swapped(tools: &mut Tools, outside: &str, i: u32) -> bool {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     let c = |p: &Path| CString::new(p.as_os_str().as_bytes()).unwrap();
-    for i in 0..40u32 {
-        let dir = PathBuf::from(format!("in{i}/x"));
-        let link = PathBuf::from(format!("l{i}"));
-        std::os::unix::fs::symlink(outside, &link).unwrap();
-        let (d, l) = (c(&dir), c(&link));
-        let t = std::thread::spawn(move || {
-            let until = std::time::Instant::now() + Duration::from_secs(5);
-            while fs::symlink_metadata(&dir).is_err() {
-                if std::time::Instant::now() > until {
-                    return;
-                }
-                std::hint::spin_loop();
+    let dir = PathBuf::from(format!("in{i}/x"));
+    let link = PathBuf::from(format!("l{i}"));
+    std::os::unix::fs::symlink(outside, &link).unwrap();
+    let (d, l) = (c(&dir), c(&link));
+    let t = std::thread::spawn(move || {
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        while fs::symlink_metadata(&dir).is_err() {
+            if std::time::Instant::now() > until {
+                return;
             }
-            let t = std::time::Instant::now();
-            while t.elapsed() < Duration::from_micros(u64::from(i * 37 % 1500)) {
-                std::hint::spin_loop();
-            }
-            // SAFETY: two valid C strings.
-            unsafe {
-                libc::renameat2(
-                    libc::AT_FDCWD,
-                    d.as_ptr(),
-                    libc::AT_FDCWD,
-                    l.as_ptr(),
-                    libc::RENAME_EXCHANGE,
-                );
-            }
-        });
-        let _ = tools.call(
-            "github_get",
-            &json!({"source": "ann/lib", "path": format!("in{i}")}),
-        );
-        t.join().unwrap();
-        if fs::read_dir(outside).unwrap().next().is_some() {
-            return format!("outside after {} tries", i + 1);
+            // Long before anything is written: git needs the computer now.
+            std::thread::sleep(Duration::from_micros(20));
         }
-        let _ = fs::remove_dir_all(format!("in{i}"));
-        let _ = fs::remove_file(format!("l{i}"));
-        let _ = fs::remove_dir_all(format!("l{i}"));
+        let t = std::time::Instant::now();
+        while t.elapsed() < Duration::from_micros(u64::from(i * 37 % 1500)) {
+            std::hint::spin_loop();
+        }
+        // SAFETY: two valid C strings.
+        unsafe {
+            libc::renameat2(
+                libc::AT_FDCWD,
+                d.as_ptr(),
+                libc::AT_FDCWD,
+                l.as_ptr(),
+                libc::RENAME_EXCHANGE,
+            );
+        }
+    });
+    let _ = tools.call(
+        "github_get",
+        &json!({"source": "ann/lib", "path": format!("in{i}")}),
+    );
+    t.join().unwrap();
+    if fs::read_dir(outside).unwrap().next().is_some() {
+        return true;
     }
-    "never".into()
+    let _ = fs::remove_dir_all(format!("in{i}"));
+    let _ = fs::remove_file(format!("l{i}"));
+    let _ = fs::remove_dir_all(format!("l{i}"));
+    false
 }
 
 /// The tools are in no sandbox. A program in Codex's sandbox, which may write

@@ -55,6 +55,7 @@ tested (paused)".
 | `crates/sc-host/` | The host ([docs/host.md](docs/host.md)). Never edit its shipped `migrations/`. |
 | `crates/sc/src/runner.rs`, `cli_runner.rs`, `cli_runs.rs` | Agent runs that people start through a host ([docs/runs.md](docs/runs.md)): the computer that does them, and the way there. |
 | `crates/sc-rights/` | Who else can open a key file on Windows. |
+| `crates/sc-seal/` | The cipher `sc` seals with, apart so that tests run it optimised. |
 | `xtask/` | Repo tooling for every platform. |
 | `packaging/` | The installers for Windows and Linux ([README](packaging/README.md)). They delete only files they put there; no change may weaken that. |
 | `docs/security/` | Threat model, crypto choices, audits, red-team reports. Long: search them for the threat or module you touch. |

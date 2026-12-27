@@ -2,10 +2,12 @@
 //! each test says what should hold. The attacks are shell scripts; on Windows
 //! they run in the `sh` that comes with Git.
 
+mod beside;
 mod queue_common;
 #[path = "queue_common/round2.rs"]
 mod round2;
 
+use beside::side_by_side;
 use queue_common::*;
 use sc::crypto::Key;
 use sc::gov;
@@ -1309,20 +1311,22 @@ fn rv114_what_a_check_left_printing_ends_with_it() {
 /// was stopped (T131).
 #[test]
 fn t131_what_a_check_left_running_ends_with_it() {
-    let notes = signals();
-    let beat = notes.path().join("beat");
-    let left = format!("while :; do echo x > '{}'; sleep 0.1; done", beat.display());
-    for (end, state) in [
-        ("exit 0", QueueState::Landed),
-        ("exit 1", QueueState::SentBack),
-        ("sleep 60", QueueState::SentBack),
-    ] {
+    // (The limit is for the last one alone: it is waited for.)
+    let ends = [
+        ("exit 0", 30, QueueState::Landed),
+        ("exit 1", 30, QueueState::SentBack),
+        ("sleep 60", 3, QueueState::SentBack),
+    ];
+    side_by_side(ends, |(end, limit, state)| {
+        let notes = signals();
+        let beat = notes.path().join("beat");
+        let left = format!("while :; do echo x > '{}'; sleep 0.1; done", beat.display());
         let mut q = Q::new(&format!(
             "check tests if test -e left; then sh left </dev/null >/dev/null 2>&1 & sleep 1; {end}; fi\n"
         ));
         let e = q.put("a", &[("left", &left)]);
         let how = LanderOpts {
-            check_limit: Duration::from_secs(4),
+            check_limit: Duration::from_secs(limit),
             retries: 0,
             ..opts()
         };
@@ -1333,7 +1337,7 @@ fn t131_what_a_check_left_running_ends_with_it() {
         fs::remove_file(&beat).unwrap();
         std::thread::sleep(Duration::from_millis(1500));
         assert!(!beat.exists(), "{end}: it still runs");
-    }
+    });
 }
 
 /// A lander that was killed leaves the copy it tested, with what is private

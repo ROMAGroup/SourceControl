@@ -3,6 +3,8 @@
 //! agent's work either lands or is refused cleanly. Nothing is lost or mixed
 //! up. Attack names (`t8x_...`) match docs/security/threat-model.md.
 
+mod long;
+
 use sc::repo::{By, CommitOpts, Repo, RepoError};
 use std::fs;
 use std::path::Path;
@@ -207,31 +209,48 @@ fn t80_racing_pushes_never_lose_an_accepted_push() {
 /// A command that crashed leaves no lock behind: the lock is the OS's and
 /// goes with the process. A `.sc/lock` file left by an older build (which
 /// used the file's existence as the lock) does not block anyone either.
+///
+/// Told not to wait at all, a save that finds the lock held fails, however
+/// fast or slow the machine is. A save that is slow for another reason is slow
+/// each time, and a machine that stalls is not: one try in five has to end in
+/// time (studio lead, 2026-12-26).
 #[test]
 fn t81_a_crashed_command_cannot_leave_the_repository_locked() {
     let d = tempfile::tempdir().unwrap();
-    let root = d.path().join("w");
-    fs::create_dir_all(&root).unwrap();
-    let r = Repo::init(&root).unwrap();
-    fs::write(root.join(".sc-visibility"), "public **\n").unwrap();
-    fs::write(root.join(".sc/lock"), "pid 999999\n").unwrap();
-    fs::write(root.join("a"), "1").unwrap();
-    let t0 = Instant::now();
-    commit(&r, "after a crash", agent(1));
-    // An OS lock taken and then released, as when a process dies holding it.
-    {
-        let f = fs::OpenOptions::new()
-            .write(true)
-            .open(root.join(".sc/lock"))
-            .unwrap();
-        f.lock().unwrap();
+    let mut took = Vec::new();
+    for n in 1..=5 {
+        let root = d.path().join(format!("w{n}"));
+        fs::create_dir_all(&root).unwrap();
+        Repo::init(&root).unwrap();
+        fs::write(root.join(".sc-visibility"), "public **\n").unwrap();
+        fs::write(root.join(".sc/lock"), "pid 999999\n").unwrap();
+        let save = |text: &str| {
+            fs::write(root.join("a"), text).unwrap();
+            let out = std::process::Command::new(env!("CARGO_BIN_EXE_sc"))
+                .current_dir(&root)
+                .env("SC_LOCK_WAIT", "0")
+                .args(["commit", "-m", text, "--person", "p"])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{text}: {out:?}");
+        };
+        let from = Instant::now();
+        save("after a crash");
+        // An OS lock taken and then released, as when a process dies holding it.
+        {
+            let f = fs::OpenOptions::new()
+                .write(true)
+                .open(root.join(".sc/lock"))
+                .unwrap();
+            f.lock().unwrap();
+        }
+        save("after a dead holder");
+        took.push(from.elapsed());
+        if took[n - 1] < Duration::from_secs(5) {
+            return;
+        }
     }
-    fs::write(root.join("a"), "2").unwrap();
-    commit(&r, "after a dead holder", agent(1));
-    assert!(
-        t0.elapsed() < Duration::from_secs(5),
-        "no waiting on a dead lock"
-    );
+    panic!("no waiting on a dead lock: {took:?}");
 }
 
 /// While another command holds the lock, a second one waits for it and
@@ -522,10 +541,7 @@ fn t89_a_freeze_stops_landings_even_fast_forwards() {
 fn t90_a_fast_forward_landing_does_not_walk_the_whole_history() {
     fn repo(n: usize) -> Two {
         let t = two("public **\n", &[("x", "1\n")]);
-        for i in 0..n {
-            fs::write(t.ra.join("x"), format!("{i}\n")).unwrap();
-            commit(&t.a, "h", agent(1));
-        }
+        long::history(&t.ra, "x", n);
         t.a.push(&t.h, "main", &agent(1), None, None).unwrap();
         t.a.switch("next", None, true, &agent(1)).unwrap();
         t

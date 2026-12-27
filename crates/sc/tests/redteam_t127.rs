@@ -4,11 +4,14 @@
 //! a CONFIRMED finding; a passing one is REFUTED. Needs `git` on PATH for
 //! the import tests only.
 
+mod growth;
+mod long;
+
 use sc::repo::{By, CommitOpts, ImportOpts, Repo, RepoError};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 fn agent(i: usize) -> By {
     By {
@@ -358,6 +361,67 @@ fn rp_10_a_long_journal_does_not_stall_branch_creation() {
     let took = start.elapsed();
     eprintln!("rp_10 took {took:?}");
     assert!(took.as_secs() < 5, "creating rel took {took:?} ({r:?})");
+}
+
+/// RP-10 once more, for a walk that is cheap for each line and still grows with
+/// the journal, which 5 seconds for 1,500 lines let through.
+/// A long-lived hub, with one journal line for each commit.
+/// Creating a protected branch at the oldest commit walks the journal newest
+/// first and does an ancestor walk per line, twice. Each walk has to end where
+/// the line before began: the hub holds its lock for the whole check, and a
+/// refused attempt costs the same.
+#[test]
+fn rp_10_each_line_of_a_long_journal_is_walked_to_from_the_line_before() {
+    const LINES: usize = 1_000;
+    let hub_of = |n: usize| {
+        let t = two(
+            "public **\n",
+            &[(".sc-governance", "branch main rel\n"), ("a", "0\n")],
+        );
+        let mut ids = vec![t.first.clone()];
+        ids.extend(long::history(&t.ra, "a", n - 1));
+        t.a.push(&t.h, "main", &person(), None, None).unwrap();
+        let j = t.h.join(".sc/journal.jsonl");
+        let mut s = fs::read_to_string(&j).unwrap();
+        for w in ids.windows(2) {
+            s.push_str(&format!(
+                "{{\"time\":1,\"branch\":\"main\",\"old\":\"{}\",\"new\":\"{}\",\"action\":\"push\",\"by\":{{}},\"prev\":\"\"}}\n",
+                w[0], w[1]
+            ));
+        }
+        fs::write(&j, s).unwrap();
+        set_branch(&t.ra, "rel", &ids[1]);
+        t
+    };
+    // The same each time: the hub is as it was before.
+    let create = |t: &Two| {
+        let kept = ["refs.json", "journal.jsonl"].map(|f| t.h.join(".sc").join(f));
+        let was = kept.each_ref().map(|f| fs::read(f).unwrap());
+        let clock = growth::Clock::start();
+        let r = t.a.push(&t.h, "rel", &person(), None, None);
+        let took = clock.elapsed();
+        assert!(r.is_ok(), "{r:?}");
+        kept.iter()
+            .zip(was)
+            .for_each(|(f, w)| fs::write(f, w).unwrap());
+        vec![took]
+    };
+    let large = hub_of(LINES * growth::STEP);
+    // 0.2 seconds, and 6 or more with a walk from the tip or a look at the
+    // journal for each line. Up to 2 there is no such walk: what others write
+    // to the disk at that time counts for more than the work, so the growth
+    // is looked at only above that.
+    let start = Instant::now();
+    let slow = |_| start.elapsed().as_secs() > 20 || create(&large)[0] > Duration::from_secs(2);
+    if (0..5).all(slow) {
+        let small = hub_of(LINES);
+        growth::assert_linear_steps(
+            &["a protected branch where the journal is long"],
+            Duration::from_secs(5),
+            || create(&small),
+            || create(&large),
+        );
+    }
 }
 
 fn git(dir: &Path, args: &[&str]) {
