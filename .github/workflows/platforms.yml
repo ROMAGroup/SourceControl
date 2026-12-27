@@ -388,6 +388,8 @@ jobs:
       - name: Lint the scripts
         if: runner.os == 'Linux'
         run: shellcheck -S warning packaging/*.sh packaging/*/*.sh
+      - name: Test the list of licences
+        run: bash packaging/test/notices.sh
       - name: Build it
         run: bash packaging/${{ runner.os == 'Linux' && 'linux/box.sh' || 'build.sh' }}
       - name: Install, update, break and remove it (Windows)

@@ -24,9 +24,16 @@ SOFTWARE.'
 
 cargo fetch --locked --quiet
 meta=$(cargo metadata --locked --format-version 1)
-about() { # <name> <version> <field>
-  jq -r --arg n "$1" --arg v "$2" ".packages[] | select(.name == \$n and .version == \$v) | $3" <<<"$meta" | tr -d '\r'
-}
+# All that is asked of a package, read once: to start jq for each took a minute
+# on Windows. A field ends at the character 31 and a package at 30, which no
+# text of a person holds; a line can end in the middle of a field.
+facts=$(jq -j '.packages[] | ([.name + " " + .version, .license // "", .repository // "", .manifest_path,
+  ([.authors[] | sub(" *<.*"; "")] | join(", "))] | join("\u001f")), "\u001e"' <<<"$meta" | tr -d '\r')
+declare -A licenses pages manifests authors
+while IFS=$'\x1f' read -r -d $'\x1e' id license page manifest people; do
+  [ -z "${manifests[$id]:-}" ] || { echo "Two packages are called $id" >&2; exit 1; }
+  licenses[$id]=$license pages[$id]=$page manifests[$id]=$manifest authors[$id]=$people
+done <<<"$facts"
 
 echo "SourceControl contains this work of others."
 # "name v1.2.3", with "(folder)" behind it for packages of our own.
@@ -34,9 +41,10 @@ list=$(cargo tree --locked -p sc -e normal --prefix none --format '{p}' | tr -d 
   sed 's/ (proc-macro)//; s/ (\*)//' | grep -v ' (' | LC_ALL=C sort -u)
 while read -r name version; do
   version=${version#v}
-  license=$(about "$name" "$version" '.license // ""')
-  printf '\n==== %s %s (%s)\n==== %s\n' "$name" "$version" "$license" "$(about "$name" "$version" '.repository // ""')"
-  manifest=$(about "$name" "$version" .manifest_path)
+  id="$name $version"
+  manifest=${manifests[$id]:?is not in the metadata}
+  license=${licenses[$id]}
+  printf '\n==== %s %s (%s)\n==== %s\n' "$name" "$version" "$license" "${pages[$id]}"
   dir=${manifest//\\//}
   dir=${dir%/*}
   found=
@@ -49,7 +57,7 @@ while read -r name version; do
   if [ -z "$found" ]; then
     # Some packages leave the file out. MIT's text is always the same.
     case $license in
-      *MIT*) printf '\nCopyright (c) %s\n\n%s\n' "$(about "$name" "$version" '[.authors[] | sub(" *<.*"; "")] | join(", ")')" "$mit" ;;
+      *MIT*) printf '\nCopyright (c) %s\n\n%s\n' "${authors[$id]}" "$mit" ;;
       *) echo "$name $version ($license) comes without a licence text" >&2; exit 1 ;;
     esac
   fi

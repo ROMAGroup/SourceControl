@@ -54,6 +54,9 @@ jobs:
           sudo mount -t tmpfs -o mode=1777,size=9G tmpfs /mnt/memory
           echo TMPDIR=/mnt/memory >> "$GITHUB_ENV"
       - run: cargo xtask check ${{ matrix.part }}
+      # On Windows it runs with the installer (platforms.yml).
+      - run: bash packaging/test/notices.sh
+        if: ${{ !cancelled() && matrix.part == 'lint' }}
   unit:
     # Another part of `cargo xtask check`: the unit tests. One program has
     # nearly all of them, and `check` waited for it.
