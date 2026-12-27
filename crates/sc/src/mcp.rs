@@ -143,6 +143,24 @@ impl Shape {
     }
 }
 
+/// Whether some run or person has a tool of this name.
+fn is_tool(name: &str) -> bool {
+    let all = |in_run| Shape {
+        here: true,
+        in_run,
+        open: true,
+        full: true,
+        commands: true,
+        language: true,
+        debug: true,
+        files: true,
+        web: true,
+        github: true,
+    };
+    let there = |in_run| tools_for(&all(in_run)).iter().any(|t| t["name"] == name);
+    there(true) || there(false)
+}
+
 fn tools_for(t: &Shape) -> Vec<Value> {
     let mut v = vec![];
     let mut add = |name: &str, reads: bool, about: &str, schema: Value| {
@@ -771,9 +789,7 @@ impl Server {
         if let Some(run) = self.run.as_ref().filter(|r| r.open) {
             let (how, said) = match &r {
                 Ok(t) => (agent::Call::Done, t.clone()),
-                Err(e) if self.offers(name).unwrap_or(false) => {
-                    (agent::Call::Refused, e.to_string())
-                }
+                Err(e) if is_tool(name) => (agent::Call::Refused, e.to_string()),
                 Err(e) => (agent::Call::Unknown, e.to_string()),
             };
             agent::note_call(run, name, a, how, &said)?;

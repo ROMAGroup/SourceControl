@@ -2447,48 +2447,65 @@ pub fn stop(id: &str) -> Result<Run> {
 pub enum Call {
     /// It did what it was asked.
     Done,
-    /// It did not.
+    /// It did not, or this run has it not.
     Refused,
-    /// There is no such tool.
+    /// No run has such a tool.
     Unknown,
 }
 
-/// What goes on record of a tool's use: what was asked and answered, without a
-/// value that was or may have been meant as a secret and that nobody knows for
-/// one. `env_set` is where secrets are handed over. One that it refused is
-/// wrong somewhere, and where its value stands is anybody's guess; `env-set` is
-/// a tool that there is not. So nothing of those is kept but that they were.
+/// What goes on record of a tool's use: its name, what was asked and what was
+/// answered, without a value that may have been meant as a secret and that
+/// nobody knows for one. `env_set` is where secrets are handed over. One that
+/// it refused is wrong somewhere, and where its value stands is anybody's
+/// guess; `env-set` is a tool that there is not; and `env_change` takes names
+/// of secrets, for which a value is easily put. So nothing of those is kept but
+/// that they were.
 fn without_values(
     tool: &str,
     asked: &serde_json::Value,
     how: Call,
     said: &str,
-) -> (serde_json::Value, String) {
+) -> (String, serde_json::Value, String) {
+    const OUT: &str = "(left out)";
+    // A line that it refused for what stands behind these is no secret's.
+    const PLAIN: [&str; 7] = ["var", "path", "setup", "build", "test", "task", "cache"];
+    let plain = || {
+        let line = asked["line"].as_str().unwrap_or_default();
+        PLAIN.contains(&line.split_whitespace().next().unwrap_or_default())
+    };
+    let fields: &[&str] = match tool {
+        "env_set" => &["kind", "name", "value"],
+        "env_change" => &["line", "remove"],
+        _ => &[],
+    };
     let why = match how {
         Call::Unknown => "there is no such tool, and what it was asked is left out",
-        Call::Refused if tool == "env_set" => {
+        Call::Refused if tool == "env_set" || (tool == "env_change" && !plain()) => {
             "refused; what was asked is left out, as it may hold a secret"
         }
-        _ if tool == "env_set" => {
+        _ => {
             let mut asked = asked.clone();
             let secret = asked["kind"] == "secret";
-            if let Some(a) = asked.as_object_mut() {
+            if let Some(a) = asked.as_object_mut().filter(|_| !fields.is_empty()) {
                 let all = a.len();
-                a.retain(|k, _| ["kind", "name", "value"].contains(&k.as_str()));
+                a.retain(|k, _| fields.contains(&k.as_str()));
                 if a.len() < all {
-                    a.insert("others".into(), "(left out)".into());
+                    a.insert("others".into(), OUT.into());
                 }
                 if let Some(v) = a.get_mut("value")
                     && (secret || !v.is_string())
                 {
-                    *v = "(left out)".into();
+                    *v = OUT.into();
                 }
             }
-            return (asked, said.into());
+            return (tool.into(), asked, said.into());
         }
-        _ => return (asked.clone(), said.into()),
     };
-    (serde_json::json!({}), why.into())
+    let name = match how == Call::Refused || crate::ring::is_name(tool) {
+        true => tool,
+        false => "(what is no tool's name)",
+    };
+    (name.into(), serde_json::json!({}), why.into())
 }
 
 /// Puts a tool an open run used on its record: what was asked, and how the
@@ -2506,11 +2523,7 @@ pub fn note_call(
         Local::default()
     };
     let hide = hide_of(r, &l, &[]);
-    let (asked, said) = without_values(tool, asked, how, said);
-    let tool = match how == Call::Unknown && !crate::ring::is_name(tool) {
-        true => "(what is no tool's name)",
-        false => tool,
-    };
+    let (tool, asked, said) = without_values(tool, asked, how, said);
     let l = serde_json::json!({
         "time": now(), "tool": tool, "asked": asked, "ok": how == Call::Done,
         // Hidden first: half a secret is not known for one.
@@ -3368,8 +3381,9 @@ mod tests {
         use serde_json::json;
         const S: &str = "battery-staple-horse";
         let kept = |tool: &str, asked: serde_json::Value, how: Call| {
-            let (a, said) = without_values(tool, &asked, how, &format!("{asked} is wrong"));
-            format!("{a} {said}")
+            let wrong = format!("{tool} {asked} is wrong");
+            let (t, a, said) = without_values(tool, &asked, how, &wrong);
+            format!("{t} {a} {said}")
         };
         for (tool, asked, how) in [
             (
@@ -3400,8 +3414,12 @@ mod tests {
             let k = kept(tool, asked.clone(), how);
             assert!(!k.contains(S) && k.contains("left out"), "{asked}: {k}");
         }
+        // Nor a name that is none, where the call was written into it.
+        let k = kept(&format!("env_set {S}"), json!({}), Call::Unknown);
+        assert!(!k.contains(S), "{k}");
+        assert!(kept("env-set", json!({}), Call::Unknown).contains("env-set"));
         // One that was accepted keeps what it says rightly, and no more.
-        let of = |asked| without_values("env_set", &asked, Call::Done, "set").0;
+        let of = |asked| without_values("env_set", &asked, Call::Done, "set").1;
         let a = of(json!({ "kind": "secret", "name": "W", "value": S, "Value": S, S: 1 }));
         assert!(a["name"] == "W" && !a.to_string().contains(S), "{a}");
         let a = of(json!({ "kind": "var", "name": "W", "value": [S] }));
@@ -3412,7 +3430,28 @@ mod tests {
         let run = json!({ "command": "false" });
         assert_eq!(
             without_values("run", &run, Call::Refused, "no"),
-            (run.clone(), "no".into())
+            ("run".into(), run.clone(), "no".into())
+        );
+        // A line of the environment holds no secret's value where it is right.
+        for line in [
+            format!("secret W={S}"),
+            format!("secret W {S}"),
+            format!("Secret W={S}"),
+            format!("W={S}"),
+            S.into(),
+        ] {
+            let k = kept("env_change", json!({ "line": line }), Call::Refused);
+            assert!(!k.contains(S), "{line}: {k}");
+        }
+        let k = kept("env_change", json!([format!("var W={S}")]), Call::Refused);
+        assert!(!k.contains(S), "{k}");
+        let more = json!({ "line": "secret W", "value": S });
+        let (_, a, _) = without_values("env_change", &more, Call::Done, "changed");
+        assert!(a["line"] == "secret W" && !a.to_string().contains(S), "{a}");
+        let task = json!({ "line": "task lint", "remove": true });
+        assert_eq!(
+            without_values("env_change", &task, Call::Refused, "there is none"),
+            ("env_change".into(), task.clone(), "there is none".into())
         );
     }
 

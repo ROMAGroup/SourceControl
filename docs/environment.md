@@ -183,7 +183,8 @@ It adds tools for files (`file_list`, `file_read`, `file_write`, `file_edit`,
 `file_delete`, `file_search`) and `finish`, which judges the work and answers
 what is wrong, or ends the run. `sc agent tool --run ID NAME JSON` uses one
 from a command line. Files, commands and secrets stay on the host. What was
-asked and answered is in the run's transcript. A server that saw a file
+asked and answered is in the run's transcript, but for what may be a secret
+that was saved wrongly. A server that saw a file
 does not write over what someone else made of it since; `sc agent tool` does
 not remember what it saw.
 

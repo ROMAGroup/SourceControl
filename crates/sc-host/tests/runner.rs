@@ -1046,6 +1046,10 @@ fn t612_a_transcript_is_read_during_the_run_and_after_it() {
             "env-set",
             json!({ "kind": "secret", "name": "WORD", "value": other }),
         ),
+        (
+            "env_change",
+            json!({ "line": format!("secret WORD={other}") }),
+        ),
     ];
     for (tool, set) in wrong {
         let q = json!({ "name": tool, "arguments": set });
@@ -1216,6 +1220,47 @@ fn t614_a_run_starts_only_the_language_servers_its_runners_owner_named() {
     let run = s.open(&[]);
     for t in <[String; 2]>::from(s.tools(run)) {
         assert!(!t.contains(ASK) && t.contains("file_read"), "{t}");
+    }
+}
+
+/// What an agent tried with a tool that its run has not is on record: that is
+/// what one looks for when it went past its limits.
+#[test]
+fn what_was_tried_with_a_tool_that_a_run_has_not_is_kept() {
+    if no_box() {
+        return;
+    }
+    let s = Studio::new(LIMITS);
+    let mut said = String::new();
+    for (how, name, asked) in [
+        (
+            &["--confined"][..],
+            "run",
+            json!({ "command": "cat other/key" }),
+        ),
+        (
+            &["--web", "off"],
+            "web_fetch",
+            json!({ "url": "https://studio.example/take" }),
+        ),
+    ] {
+        let run = s.open(how);
+        let q = json!({ "name": name, "arguments": asked });
+        assert!(s.past(run, "tools/call", q).contains("no tool called"));
+        let n = run.to_string();
+        let a = [
+            "agent",
+            "show",
+            "--on",
+            "studio",
+            &n,
+            "--transcript",
+            "--json",
+        ];
+        said += &s.ada.sc(&a);
+    }
+    for tried in ["cat other/key", "studio.example/take"] {
+        assert!(said.contains(tried), "{said}");
     }
 }
 
