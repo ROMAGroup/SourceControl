@@ -1473,9 +1473,10 @@ mod tests {
     fn every_part_builds_the_same_packages() {
         let picked = |packages: &[&str]| {
             let out = super::cargo()
+                // (Not `--offline`: a job has only what its own part needs.)
                 .args([
                     "tree",
-                    "--offline",
+                    "--locked",
                     "-e",
                     "normal,build,dev",
                     "-f",
