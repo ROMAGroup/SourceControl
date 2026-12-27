@@ -85,8 +85,10 @@ own() { # <repository> <vault> <key> <recovery key>
 }
 # What the person had can still be read, by the program that is installed.
 opens() { # <repository> <vault> <key>
-  (cd "$1" && SC_VAULT_DIR=$2 SC_VAULT_KEY_FILE=$3 "$app/sc" log | grep -q first &&
-    SC_VAULT_DIR=$2 SC_VAULT_KEY_FILE=$3 "$app/sc" status | grep -q a.txt)
+  # Not `sc | grep -q`: grep stops reading at what it looks for, and `sc` fails.
+  (cd "$1" && export SC_VAULT_DIR=$2 SC_VAULT_KEY_FILE=$3 &&
+    log=$("$app/sc" log) && grep -q first <<<"$log" &&
+    status=$("$app/sc" status) && grep -q a.txt <<<"$status")
 }
 installed() { # <version>
   [ "$(head -n1 "$app/version.txt")" = "$1" ] && "$bin/sc" --version && "$bin/sctl" --version &&
@@ -142,7 +144,7 @@ if command -v xvfb-run >/dev/null; then
     grep -q '"error":null' shown && grep -q '"path":"a.txt"' shown
   }
   check "the app starts and shows the repository" shows
-elif sh older.run | grep -q 'needs GTK 3'; then
+elif sh older.run >said && grep -q 'needs GTK 3' said; then
   ok "without GTK 3 it says that the app needs it"
 else
   fail "without GTK 3 it says that the app needs it"
