@@ -272,6 +272,8 @@ pub struct Server {
     host: Arc<Host>,
     stop: watch::Sender<bool>,
     listener: TcpListener,
+    /// Of the certificate that was read.
+    stamps: Vec<Option<SystemTime>>,
 }
 
 /// Why the host does not start.
@@ -349,6 +351,8 @@ impl Server {
         log: Box<Log>,
     ) -> Result<Server, StartError> {
         check(&set)?;
+        // First: what changes while it is read is read again.
+        let stamps = stamps(&set);
         let tls = RwLock::new(load_tls(&set)?);
         let listener = TcpListener::bind(at).await?;
         let (stop, stopping) = watch::channel(false);
@@ -378,6 +382,7 @@ impl Server {
             host: Arc::new(host),
             stop,
             listener,
+            stamps,
         })
     }
 
@@ -392,7 +397,7 @@ impl Server {
         let h = self.host;
         h.act("host.start", Outcome::Done, None).await?;
         (h.log)("ready");
-        let care = tokio::spawn(h.clone().care());
+        let care = tokio::spawn(h.clone().care(self.stamps));
         let look = tokio::spawn(h.clone().look());
         let mut until = std::pin::pin!(until);
         let mut tasks = tokio::task::JoinSet::new();
@@ -604,8 +609,8 @@ impl Host {
     }
 
     /// Regular care: a changed certificate, and floods not yet written down.
-    async fn care(self: Arc<Host>) {
-        let mut have = stamps(&self.set);
+    /// `have` belongs to the certificate in use.
+    async fn care(self: Arc<Host>, mut have: Vec<Option<SystemTime>>) {
         let mut hung = 0;
         let mut tidied: Option<Instant> = None;
         loop {
