@@ -280,6 +280,55 @@ async fn t397_who_asks_for_much_work_waits_and_the_others_do_not() {
     h.end().await;
 }
 
+/// T397: the wait that somebody is told is enough, also when the host had to
+/// wait itself to write down that it refused them.
+#[tokio::test(flavor = "multi_thread")]
+async fn t397_the_wait_that_is_named_is_enough() {
+    let h = start(|s| {
+        let r = Rate {
+            burst: 0.01,
+            each_second: 0.1,
+        };
+        s.rates = Rates {
+            time: [r; 4],
+            ..Rates::default()
+        };
+    })
+    .await;
+    let list = Ask::Repositories {};
+    let mut bob = h.sign_in(&h.token("bob").1).await.unwrap();
+    let db = h.db.clone();
+    let (began, begun) = std::sync::mpsc::channel::<()>();
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let slow = std::thread::spawn(move || {
+        db.write("slow", LONG, move |_| {
+            let _ = began.send(());
+            let _ = wait.recv_timeout(LONG);
+            std::thread::sleep(Duration::from_secs(1));
+            Ok::<_, sc_host::DbError>(())
+        })
+    });
+    begun.recv_timeout(LONG).unwrap();
+    // The first that is refused is written down, and the database is busy for
+    // a second: on his account that is as much as anybody can owe, 0.4 s more.
+    let mut told = None;
+    for _ in 0..1000 {
+        let _ = go.send(());
+        if let Err(e) = bob.ask::<Repositories>(&list).await {
+            let f = fault::<()>(Err(e));
+            assert_eq!(f.kind, FaultKind::TooMuch);
+            told = f.retry_ms;
+            break;
+        }
+    }
+    slow.join().unwrap().unwrap();
+    let told = Duration::from_millis(told.expect("he is told to wait"));
+    tokio::time::sleep(told + Duration::from_millis(20)).await;
+    let r: Repositories = bob.ask(&list).await.unwrap();
+    assert!(!r.repositories.is_empty());
+    h.end().await;
+}
+
 /// T397: work that waits holds a place too, and there are only so many.
 #[tokio::test(flavor = "multi_thread")]
 async fn t397_one_person_never_has_all_hands_of_the_host() {

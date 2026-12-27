@@ -272,6 +272,8 @@ pub struct Server {
     host: Arc<Host>,
     stop: watch::Sender<bool>,
     listener: TcpListener,
+    /// Of the certificate that was read.
+    stamps: Vec<Option<SystemTime>>,
 }
 
 /// Why the host does not start.
@@ -349,6 +351,8 @@ impl Server {
         log: Box<Log>,
     ) -> Result<Server, StartError> {
         check(&set)?;
+        // First: what changes while it is read is read again.
+        let stamps = stamps(&set);
         let tls = RwLock::new(load_tls(&set)?);
         let listener = TcpListener::bind(at).await?;
         let (stop, stopping) = watch::channel(false);
@@ -378,6 +382,7 @@ impl Server {
             host: Arc::new(host),
             stop,
             listener,
+            stamps,
         })
     }
 
@@ -392,7 +397,7 @@ impl Server {
         let h = self.host;
         h.act("host.start", Outcome::Done, None).await?;
         (h.log)("ready");
-        let care = tokio::spawn(h.clone().care());
+        let care = tokio::spawn(h.clone().care(self.stamps));
         let look = tokio::spawn(h.clone().look());
         let mut until = std::pin::pin!(until);
         let mut tasks = tokio::task::JoinSet::new();
@@ -569,7 +574,10 @@ impl Host {
         let Some(times) = self.floods.count(what, &key, Instant::now()) else {
             return;
         };
-        self.write_flood(what, who, Some(from), times).await;
+        // The host's own work: on their account it would come after the wait
+        // that they are told, and make that too short.
+        let write = self.write_flood(what, who, Some(from), times);
+        PAYER.scope(None, write).await;
     }
 
     async fn write_flood(
@@ -601,8 +609,8 @@ impl Host {
     }
 
     /// Regular care: a changed certificate, and floods not yet written down.
-    async fn care(self: Arc<Host>) {
-        let mut have = stamps(&self.set);
+    /// `have` belongs to the certificate in use.
+    async fn care(self: Arc<Host>, mut have: Vec<Option<SystemTime>>) {
         let mut hung = 0;
         let mut tidied: Option<Instant> = None;
         loop {
@@ -645,7 +653,8 @@ impl Host {
         }
     }
 
-    /// Removes sign-ins that are over for long, one account at a time.
+    /// Removes sign-ins that are over for long, one account at a time, and the
+    /// transcripts of runs.
     async fn tidy(self: &Arc<Host>) {
         let all = self.blocking(|h| h.db.read("untidy", accounts::untidy));
         for a in all.await.unwrap_or_default() {
@@ -656,6 +665,12 @@ impl Host {
                 (self.log)(&format!("cleaning up sign-ins failed: {e}"));
                 return;
             }
+        }
+        let done = self.blocking(|h| {
+            h.db.write("forget transcripts", WAIT, crate::runs::forget_notes)
+        });
+        if let Err(e) = done.await {
+            (self.log)(&format!("cleaning up transcripts failed: {e}"));
         }
     }
 
@@ -1348,9 +1363,11 @@ impl Conn {
             | Ask::Runs {}
             | Ask::RunStop { .. }
             | Ask::RunAsk { .. }
+            | Ask::RunRead { .. }
             | Ask::RunTake { .. }
             | Ask::RunBegan { .. }
             | Ask::RunWork { .. }
+            | Ask::RunNoted { .. }
             | Ask::RunOver { .. }) => self.runs(s, ask).await,
             Ask::Finish { .. } => {
                 let f = Fault::new(
@@ -1400,6 +1417,7 @@ impl Conn {
                     | Ask::RunTake { .. }
                     | Ask::RunBegan { .. }
                     | Ask::RunWork { .. }
+                    | Ask::RunNoted { .. }
                     | Ask::RunOver { .. }
             ),
             (None, false) => true,

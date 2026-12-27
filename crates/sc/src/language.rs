@@ -72,6 +72,9 @@ pub struct At {
     /// In an agent's run: its limits, or `None` when a person opened the
     /// whole computer to it.
     pub run: Option<Option<PathBuf>>,
+    /// Only those of these names start, whatever else is allowed: nobody is
+    /// there to ask (docs/runs.md, T614).
+    pub only: Option<Vec<String>>,
 }
 
 /// How a server may be started here.
@@ -130,6 +133,12 @@ impl At {
     fn way(&self, l: &Local, f: &Found) -> Result<Way> {
         let name = &f.server.name;
         let program = f.path.clone().unwrap_or_default();
+        if self.only.as_ref().is_some_and(|o| !o.contains(name)) {
+            return usage(format!(
+                "{name} is not on for the runs of this computer. Its owner turns it on, with the line `language {name}` in ~/.sc/{}",
+                crate::runner::FILE
+            ));
+        }
         if let Some(limits) = &self.run {
             return Ok(match limits {
                 Some(p) => Way::Boxed(Box::new(boxed::limits(p)?.offline(&program))),

@@ -63,7 +63,17 @@ fn server(
 /// Those `sc` knows, and the person's own, which come first.
 pub fn all() -> Result<Vec<Server>> {
     let mut v = own()?;
-    let known = [
+    for s in known() {
+        if !v.iter().any(|o| o.name == s.name) {
+            v.push(s);
+        }
+    }
+    Ok(v)
+}
+
+/// Those `sc` knows.
+pub fn known() -> Vec<Server> {
+    vec![
         server(
             "rust-analyzer",
             "Rust",
@@ -135,13 +145,7 @@ pub fn all() -> Result<Vec<Server>> {
             &[("dart", "dart")],
             "https://dart.dev/get-dart",
         ),
-    ];
-    for s in known {
-        if !v.iter().any(|o| o.name == s.name) {
-            v.push(s);
-        }
-    }
-    Ok(v)
+    ]
 }
 
 fn own() -> Result<Vec<Server>> {

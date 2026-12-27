@@ -11,6 +11,7 @@ sc agent open --on studio "Make the tests pass"    # answers with the run's numb
 sc agent mcp --on studio --run 7                   # what the agent's program starts for its tools
 sc agent list --on studio
 sc agent show --on studio 7
+sc agent show --on studio 7 --transcript           # what was asked of its tools and what they answered
 sc agent stop --on studio 7                        # its work so far goes to its branch; --discard: nowhere
 ```
 The run's work arrives on a branch of its own, `agent/<name>-r7`, as with
@@ -103,6 +104,18 @@ sc-host runs list
   the runner's address changes meanwhile. GitHub
   is seen as a stranger sees it.
 - **A fresh copy and folders of its own**, gone when it ends.
+- **Language servers** ([language.md](language.md)) that the runner's owner
+  named, with `language rust-analyzer` in `~/.sc/runner`; at first none. A
+  server runs parts of the project, and here nobody is there to say yes to one:
+  that line is the yes, for the runs of every repository. It works in the run's
+  sandbox, takes from the same memory and processes, has no network, and ends
+  before the work is built, tested and committed. The program is the one on the
+  runner's PATH, never one of the project's.
+- **Debugging** ([debug.md](debug.md)), where the runner's owner wrote
+  `debug yes`; at first it is off. The debugger, the one on the runner, and the
+  program are held as the run's commands are, and end with them. A debugger is
+  shown the folders around it as well, so this and `sees-sign-in` do not go
+  together.
 
 **What your agent hears** from there is what tools answered, marked as others'
 words. What tools there are and what it is told first comes from the `sc` on
@@ -120,6 +133,8 @@ only ask for less time (`--minutes`).
 | `disk-gb` | 10 | its folder, looked at every 15 seconds; a file counts as 4 KB at least |
 | `free-gb` | 5 | what stays free on the disk; looked at every second |
 | `keep-days` | 7 | how long work stays that is on no branch (below) |
+| `language NAME...` | none | language servers that runs may start; counts from the next run on, the lines above from the runner's next start |
+| `debug yes` | no | runs may debug programs; counts from the next run on |
 | `without-limits yes` | | go on where memory and processes can't be limited. What a run started still ends with it |
 | `as-root yes` | | go on as root, to try it in a container with nothing else in it: a program that gets out of its sandbox could then get at the runner's sign-in |
 | `sees-sign-in yes` | | go on where a sandbox can't be made in another one: then the programs that handle a repository could read the runner's sign-in |
@@ -156,7 +171,17 @@ anew in the middle. It keeps messages in memory only; 400 KB is the longest.
 
 **On record** (`sc-host log show`): who asked for a run and from where, also
 when it was refused; which runner took it, when and why it ended; every change
-to who may. Not what a run was told or did.
+to who may. Not what a run was told or did: that is its transcript.
+
+**Its transcript** (`--transcript`, with `--json` a line for each) has each tool
+that was used, when, with what, and how the answer begins: 2,000 letters of a
+text, 1 MB in all. The runner sends it on after each tool, also of a run that is
+thrown away. Secrets are hidden as in all else; what the agent makes a secret
+with `env_set` was on the host until then. A save that was written wrongly is
+left out whole. It is there for whoever may see the
+run, for 30 days after it ends, of each account's 50 newest runs. It lies in the
+host's database, so whoever runs the host can read it, and it is in the host's
+backups as long as those are kept.
 
 ## Set up a runner
 Linux with systemd, best on a computer or VM that holds nothing else. It needs
@@ -207,10 +232,14 @@ these places, so that no run can fill the host's disk.
 | restart the runner's computer | it takes runs again by itself |
 
 ## Not done yet
-- Secrets and private files for a run. A secret would need its owner to name it,
-  the repository on that host, and the people.
-- Its transcript: it is on the runner while the run goes on, and goes with it.
+- Secrets for a run. Its owner would name the secret, the host, the repository
+  and the people. But the runner has only the host's word for who started a run,
+  and gets every command of it through the host; and the code is the branch's,
+  whose `setup` runs before anybody looked at it. So whoever runs the host, and
+  whoever can push to the branch that a named person starts from, could have the
+  secret as well, and nothing on the runner can keep it from them. It takes
+  commands that the person's own computer signs, or a runner that uses the
+  secret itself and never gives it to the run.
+- Private files for a run.
 - Runners on macOS and Windows: there is no sandbox there.
-- Language servers ([language.md](language.md)): nobody is there to say yes to one.
-- The tool `debug` ([debug.md](debug.md)).
 - Build output kept between runs: each starts cold.

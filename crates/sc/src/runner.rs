@@ -38,6 +38,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 pub mod group;
+mod notes;
+use notes::Held;
+pub use notes::Notes;
 
 type Result<T> = std::result::Result<T, RemoteError>;
 
@@ -61,6 +64,29 @@ fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// The file in `~/.sc` in which the owner of a runner sets its limits.
 pub const FILE: &str = "runner";
+
+/// What its owner gives the runs there besides. Nothing, unless they say so, and
+/// nobody else has a say in it: neither the host nor whoever starts a run.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Given {
+    /// Language servers that they may start (T614).
+    pub language: Vec<String>,
+    /// They may debug programs (T615).
+    pub debug: bool,
+}
+
+impl Given {
+    /// The tools that a run has for that.
+    fn tools(&self) -> Vec<String> {
+        let all = [
+            ("language", !self.language.is_empty()),
+            ("debug", self.debug),
+        ];
+        let on = all.into_iter().filter(|(_, on)| *on);
+        on.map(|(n, _)| n.to_string()).collect()
+    }
+}
 
 /// What each run may take of this computer, by the word of its owner.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -89,6 +115,8 @@ pub struct Settings {
     /// A host runs on this computer too, and all of its data, copies and keys
     /// are in these places: its owner says so.
     pub beside_host: Vec<PathBuf>,
+    /// What its runs get besides.
+    pub given: Given,
 }
 
 impl Default for Settings {
@@ -105,6 +133,7 @@ impl Default for Settings {
             sees_sign_in: false,
             keep_days: 7,
             beside_host: vec![],
+            given: Given::default(),
         }
     }
 }
@@ -144,6 +173,24 @@ impl Settings {
                 "beside-host" => {
                     return Err(format!("line {}: {name} takes a whole path", i + 1));
                 }
+                "debug" => s.given.debug = yes()?,
+                "language" => {
+                    if value.is_empty() {
+                        return Err(format!("line {}: {name} takes names", i + 1));
+                    }
+                    let known = crate::language::servers::known();
+                    for n in value.split_whitespace() {
+                        if !known.iter().any(|s| s.name == n) {
+                            let all: Vec<_> = known.iter().map(|s| &s.name[..]).collect();
+                            return Err(format!(
+                                "line {}: {name} takes names of language servers: {}",
+                                i + 1,
+                                all.join(", ")
+                            ));
+                        }
+                        s.given.language.push(n.into());
+                    }
+                }
                 _ => return Err(format!("line {}: there is no {name:?}", i + 1)),
             }
         }
@@ -174,6 +221,7 @@ pub fn missing(s: &Settings) -> Vec<String> {
         ));
     }
     why.extend(not_root(s, is_root()));
+    why.extend(not_seen(s));
     if cfg!(target_os = "linux") && !crate::net::knows_own() {
         why.push("this system does not say which addresses it has (/proc/net/fib_trie), so they cannot be closed to a run".into());
     }
@@ -200,6 +248,14 @@ pub fn missing(s: &Settings) -> Vec<String> {
 fn not_root(s: &Settings, root: bool) -> Option<String> {
     (root && !s.as_root).then(|| format!(
         "this is the system's root user, and nothing can be hidden from that one for sure, this runner's sign-in neither: run it as a user of its own, who can read nothing else (docs/runs.md). To try it in a container that has nothing else in it, `as-root yes` in ~/.sc/{FILE} goes on with that"
+    ))
+}
+
+/// Why it does not start where a run gets more, and nothing of the runner's is
+/// hidden from it: a debugger is shown the folders around it.
+fn not_seen(s: &Settings) -> Option<String> {
+    (s.sees_sign_in && s.given.debug).then(|| format!(
+        "`sees-sign-in yes` and `debug yes` in ~/.sc/{FILE} do not go together: a debugger is shown the folders around it, and this runner's sign-in could be there"
     ))
 }
 
@@ -436,6 +492,9 @@ pub struct Order {
     pub id: String,
     /// What the host said.
     pub order: RunOrder,
+    /// What the runner's owner gives it.
+    #[serde(default)]
+    pub given: Given,
 }
 
 /// What it is told later, a line each.
@@ -456,6 +515,8 @@ pub enum Told {
     Began(String),
     /// The answer to a message.
     Answer(u64, String),
+    /// From this byte on, its transcript is this.
+    Noted(u64, String),
     /// It is over.
     Over(RunEnd),
 }
@@ -1199,9 +1260,9 @@ fn one(
     };
     locked(&all.runs).insert(o.run, Some(live.clone()));
     let mut opened = false;
-    let r = begin(name, o, &live).and_then(|from| {
+    let r = begin(name, s, o, &live).and_then(|(from, more)| {
         opened = true;
-        speak((name, here), o, &live, &from)
+        speak((name, here), o, &live, &from, more)
     });
     // Nothing of it goes on, however this ended.
     live.clear();
@@ -1344,6 +1405,7 @@ fn told_first(name: &str, o: &RunOrder, pass: bool) -> Result<Order> {
             pass: String::new(),
             ..o.clone()
         },
+        given: Given::default(),
     })
 }
 
@@ -1359,11 +1421,34 @@ fn step(what: &str, name: &str, o: &RunOrder, live: &Live) -> Result<()> {
     }
 }
 
+/// What a run gets, as it is written `now`: what its owner takes back is gone
+/// from the next run on. The rest goes on as when this runner began, so neither
+/// may see the sign-in where a run debugs.
+fn given_now(began: &Settings, now: Settings) -> Result<Given> {
+    let as_it_is = Settings {
+        given: now.given.clone(),
+        ..began.clone()
+    };
+    match not_seen(&now).or_else(|| not_seen(&as_it_is)) {
+        Some(why) => Err(bad(format!(
+            "{why}. Start this runner again after a change"
+        ))),
+        None => Ok(now.given),
+    }
+}
+
 /// Brings the repository, and starts the program that has the run's tools.
 /// Both in its group: what is in a repository is somebody else's as well.
-fn begin(name: &str, o: &RunOrder, live: &Live) -> Result<mpsc::Receiver<Told>> {
+fn begin(
+    name: &str,
+    s: &Settings,
+    o: &RunOrder,
+    live: &Live,
+) -> Result<(mpsc::Receiver<Told>, Vec<String>)> {
+    let mut first = told_first(name, o, false)?;
+    first.given = given_now(s, Settings::load()?)?;
     step("copy", name, o, live)?;
-    let first = told_first(name, o, false)?;
+    let more = first.given.tools();
     let mut from = live.start("one", &first)?;
     // Told before it was there.
     if let Some((_, why)) = locked(&live.ending).clone() {
@@ -1386,7 +1471,7 @@ fn begin(name: &str, o: &RunOrder, live: &Live) -> Result<mpsc::Receiver<Told>> 
             }
         }
     });
-    Ok(rx)
+    Ok((rx, more))
 }
 
 /// In [`IN`]: the repository as the run got it. Its agent works in another copy.
@@ -1442,12 +1527,13 @@ fn speak(
     o: &RunOrder,
     live: &Live,
     from: &mpsc::Receiver<Told>,
+    more: Vec<String>,
 ) -> Result<RunEnd> {
     let gone = || live.last_words();
     let facts = match from.recv().map_err(|_| gone())? {
         Told::Began(b) => b,
         Told::Over(e) => return Ok(e),
-        Told::Answer(..) => return Err(gone()),
+        Told::Answer(..) | Told::Noted(..) => return Err(gone()),
     };
     let mut line = Line::to(name)?;
     let on = || locked(&live.killed).is_none();
@@ -1457,16 +1543,35 @@ fn speak(
             here: here.into(),
             run,
             facts,
+            more,
         },
         on,
     )?;
+    // The run goes on also where the host keeps none.
+    let note = |line: &mut Line, at, text| {
+        let here = here.into();
+        let ask = Ask::RunNoted {
+            here,
+            run,
+            at,
+            text,
+        };
+        line.ask_on::<serde_json::Value>(&ask, on).is_ok()
+    };
+    let mut held = Held::default();
     let (mut done, mut text) = (0, String::new());
     loop {
         // Told to end, it says so by itself.
-        match from.try_recv() {
-            Ok(Told::Over(e)) => return home_with(name, o, live, e),
-            Err(mpsc::TryRecvError::Disconnected) => return Err(gone()),
-            _ => {}
+        loop {
+            match from.try_recv() {
+                Ok(Told::Noted(at, t)) => held.put(at, &t, |at, t| note(&mut line, at, t)),
+                Ok(Told::Over(e)) => {
+                    held.end(|at, t| note(&mut line, at, t));
+                    return home_with(name, o, live, e);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => return Err(gone()),
+                _ => break,
+            }
         }
         let ask = Ask::RunWork {
             here: here.into(),
@@ -1493,11 +1598,20 @@ fn speak(
         if live.tell(&Tell::Say(n, said)).is_err() {
             return Err(gone());
         }
-        match from.recv().map_err(|_| gone())? {
-            Told::Answer(m, a) if m == n => (done, text) = (n, a),
-            // `finish`: the harness hears of it from the host.
-            Told::Over(e) => return home_with(name, o, live, e),
-            _ => return Err(gone()),
+        loop {
+            match from.recv().map_err(|_| gone())? {
+                Told::Noted(at, t) => held.put(at, &t, |at, t| note(&mut line, at, t)),
+                Told::Answer(m, a) if m == n => {
+                    (done, text) = (n, a);
+                    break;
+                }
+                // `finish`: the harness hears of it from the host.
+                Told::Over(e) => {
+                    held.end(|at, t| note(&mut line, at, t));
+                    return home_with(name, o, live, e);
+                }
+                _ => return Err(gone()),
+            }
         }
         if text.len() > SAID {
             text = too_long(&text);
@@ -1545,6 +1659,44 @@ mod tests {
         assert!(not_root(&s("sees-sign-in yes\nwithout-limits yes"), true).is_some());
         assert!(not_root(&s("as-root yes"), true).is_none());
         assert!(not_root(&s(""), false).is_none());
+    }
+
+    /// T615: off unless its owner turns it on, and never where the runner's
+    /// sign-in could be seen.
+    #[test]
+    fn t615_debugging_is_off_until_the_owner_turns_it_on() {
+        let s = |t: &str| Settings::parse(t).unwrap();
+        assert!(!s("").given.debug && s("debug yes").given.debug);
+        assert!(Settings::parse("debug").is_err());
+        assert!(not_seen(&s("debug yes\nsees-sign-in yes")).is_some());
+        assert!(not_seen(&s("debug yes")).is_none());
+        assert!(not_seen(&s("sees-sign-in yes")).is_none());
+        // The runner goes on as it began, and the file was changed since.
+        let now = |began: &str, now: &str| given_now(&s(began), s(now)).map(|g| g.debug).ok();
+        assert_eq!(now("", "debug yes"), Some(true));
+        assert_eq!(now("debug yes", ""), Some(false));
+        assert_eq!(now("sees-sign-in yes", "debug yes"), None);
+        assert_eq!(now("", "sees-sign-in yes\ndebug yes"), None);
+        assert_eq!(now("sees-sign-in yes", "language gopls"), Some(false));
+    }
+
+    /// T614: only servers that `sc` knows, each by its name, and none at first.
+    #[test]
+    fn t614_language_servers_are_named_one_by_one() {
+        let of = |t: &str| Settings::parse(t).map(|s| s.given.language);
+        assert_eq!(of("").unwrap(), [""; 0]);
+        let two = of("language gopls\nlanguage rust-analyzer clangd").unwrap();
+        assert_eq!(two, ["gopls", "rust-analyzer", "clangd"]);
+        for bad in [
+            "language",
+            "language   # gopls",
+            "language all",
+            "language *",
+            "language gopls zls",
+            "language /bin/sh",
+        ] {
+            assert!(of(bad).unwrap_err().contains("line 1"), "{bad}");
+        }
     }
 
     #[test]

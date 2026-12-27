@@ -915,7 +915,11 @@ async fn t346_a_new_certificate_is_used_without_a_restart_and_a_broken_one_is_no
         async move {
             let until = Instant::now() + LONG;
             while !log.lock().unwrap().iter().any(|l| l.contains(what)) {
-                assert!(Instant::now() < until, "never said: {what}");
+                assert!(
+                    Instant::now() < until,
+                    "never said: {what}; but {:?}",
+                    log.lock().unwrap()
+                );
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         }
@@ -941,6 +945,68 @@ async fn t346_a_new_certificate_is_used_without_a_restart_and_a_broken_one_is_no
     assert!(Client::connect(&h.at, None).await.is_err());
     // What was open goes on.
     let _: serde_json::Value = before.ask(&Ask::Health {}).await.unwrap();
+    h.end().await;
+}
+
+/// T346: a certificate that changes while the host starts is a change too. With
+/// one thread, nothing of the host has run yet when this one changes.
+#[tokio::test]
+async fn t346_a_certificate_that_changes_during_the_start_is_seen() {
+    let h = start(|s| s.reload = Duration::from_millis(30)).await;
+    private(
+        &h.tmp.path().join("cert.pem"),
+        "-----BEGIN CERTIFICATE-----\nhalf",
+    );
+    let until = Instant::now() + LONG / 3;
+    while !h
+        .log
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|l| l.contains("the old one stays"))
+    {
+        assert!(Instant::now() < until, "{:?}", h.log.lock().unwrap());
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    h.stranger().await;
+    h.end().await;
+}
+
+/// T346: and so is one that changes between being read and the end of the
+/// reading. The certificate is a pipe here, so the test knows when it is read:
+/// the CA was read before it, and changes then.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn t346_a_file_that_changes_just_after_it_was_read_is_seen() {
+    let mut writer = None;
+    let h = start(|s| {
+        s.reload = Duration::from_millis(30);
+        let ca = s.cert.with_file_name("asks.pem");
+        std::fs::copy(s.cert.with_file_name("ca.pem"), &ca).unwrap();
+        s.client_ca = Some(ca.clone());
+        let pipe = s.cert.clone();
+        let good = std::fs::read(&pipe).unwrap();
+        std::fs::remove_file(&pipe).unwrap();
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+        writer = Some(std::thread::spawn(move || {
+            // Opens once the host reads it.
+            let mut p = std::fs::File::options().write(true).open(pipe).unwrap();
+            private(&ca, "-----BEGIN CERTIFICATE-----\nhalf");
+            let later = std::time::SystemTime::now() + Duration::from_secs(10);
+            let f = std::fs::File::options().write(true).open(&ca).unwrap();
+            f.set_modified(later).unwrap();
+            std::io::Write::write_all(&mut p, &good).unwrap();
+        }));
+    })
+    .await;
+    writer.unwrap().join().unwrap();
+    let until = Instant::now() + LONG / 3;
+    let kept = |l: &String| l.contains("the old one stays");
+    while !h.log.lock().unwrap().iter().any(kept) {
+        assert!(Instant::now() < until, "{:?}", h.log.lock().unwrap());
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     h.end().await;
 }
 
