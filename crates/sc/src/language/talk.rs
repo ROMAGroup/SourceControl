@@ -129,6 +129,8 @@ pub struct Help<'a> {
     sessions: BTreeMap<String, Session>,
     /// Failed starts, and why the last one did.
     failed: BTreeMap<String, (u32, String)>,
+    /// Those that may not start or are not there, and why.
+    off: BTreeMap<String, String>,
     /// Those that ended for want of questions.
     asleep: BTreeSet<String>,
     starts: u64,
@@ -186,6 +188,7 @@ impl<'a> Help<'a> {
             docs: BTreeMap::new(),
             sessions: BTreeMap::new(),
             failed: BTreeMap::new(),
+            off: BTreeMap::new(),
             asleep: BTreeSet::new(),
             starts: 0,
             led: BTreeSet::new(),
@@ -273,9 +276,11 @@ impl<'a> Help<'a> {
     /// Why the server for the file at `path` does not work, if it does not.
     pub fn trouble(&self, path: &str) -> Option<String> {
         let d = self.docs.get(path)?;
-        (!self.sessions.contains_key(&d.server))
-            .then(|| self.failed.get(&d.server).map(|(_, w)| w.clone()))
-            .flatten()
+        if self.sessions.contains_key(&d.server) {
+            return None;
+        }
+        let gave_up = self.failed.get(&d.server).map(|(_, w)| w);
+        gave_up.or_else(|| self.off.get(&d.server)).cloned()
     }
 
     /// The errors known now, by file.
@@ -514,7 +519,10 @@ impl<'a> Help<'a> {
         if !self.sessions.contains_key(&name) {
             return usage(match self.failed.get(&name) {
                 Some((_, why)) => why.clone(),
-                None => format!("{name} is not running here"),
+                None => match self.off.get(&name) {
+                    Some(why) => why.clone(),
+                    None => format!("{name} is not running here"),
+                },
             });
         }
         let mut to = json!({
@@ -623,9 +631,13 @@ impl<'a> Help<'a> {
             return Ok(());
         }
         let r = self.start(name);
+        self.off.remove(name);
         match r {
             Ok(None) => {}
-            Ok(Some(why)) => self.state(name, "off", Some(&why)),
+            Ok(Some(why)) => {
+                self.state(name, "off", Some(&why));
+                self.off.insert(name.into(), why);
+            }
             Err(e) => {
                 let e = e.to_string();
                 self.failed.insert(name.into(), (TRIES, e.clone()));

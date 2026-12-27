@@ -20,8 +20,8 @@ use rusqlite::Row;
 use sc::packet::Kind as Packet;
 use sc::repo::RepoError;
 use sc::sync::{
-    Ask, Fault, FaultKind, RunEnd, RunGone, RunIs, RunNext, RunOrder, RunOrders, RunSaid, RunWish,
-    SAID,
+    Ask, Fault, FaultKind, NOTED, RunEnd, RunGone, RunIs, RunNext, RunNotes, RunOrder, RunOrders,
+    RunSaid, RunWish, SAID,
 };
 use serde_json::json;
 use std::collections::HashMap;
@@ -48,6 +48,14 @@ const PATIENCE: Duration = Duration::from_secs(20);
 /// A runner asks again within [`PATIENCE`]. One that did not for so long is
 /// gone, and another start of it takes its place.
 const ALONE: Duration = Duration::from_secs(40);
+
+/// How long the transcript of a run that is over is kept, and of how many of
+/// each account's runs: as many as [`list`] shows.
+const NOTES_FOR: Duration = Duration::from_secs(30 * 24 * 3600);
+const NOTES_OF: i64 = 50;
+/// And one of a run has so many pieces, one for each time that a tool was used.
+/// Its runner sends all of it anew in a few when there is no room.
+const PIECES: i64 = 5000;
 
 /// After which time without a word something is given up.
 #[derive(Debug, Clone)]
@@ -268,7 +276,7 @@ fn whose(w: &Who) -> (i64, i64) {
 
 const IS: &str = "SELECT r.id, p.name, r.branch, r.asked, r.until, r.facts, r.why, r.end,
         r.over IS NOT NULL, r.closing IS NOT NULL, r.taken IS NOT NULL,
-        (SELECT name FROM accounts WHERE id = r.runner), r.wish
+        (SELECT name FROM accounts WHERE id = r.runner), r.wish, r.more
      FROM runs AS r JOIN repositories AS p ON p.id = r.repository
      JOIN accounts AS a ON a.id = r.account";
 
@@ -283,7 +291,7 @@ fn is(r: &Row<'_>) -> rusqlite::Result<RunIs> {
         (.., false) => "starting",
         _ => "working",
     };
-    let end: Option<String> = r.get(7)?;
+    let (end, more): (Option<String>, Option<String>) = (r.get(7)?, r.get(13)?);
     Ok(RunIs {
         run: r.get(0)?,
         repository: r.get(1)?,
@@ -296,6 +304,9 @@ fn is(r: &Row<'_>) -> rusqlite::Result<RunIs> {
         web: wish.as_ref().and_then(|w| w.web.clone()),
         github: wish.and_then(|w| w.github),
         facts,
+        more: more
+            .and_then(|m| serde_json::from_str(&m).ok())
+            .unwrap_or_default(),
         said: None,
         why: r.get(6)?,
         end: end.and_then(|e| serde_json::from_str(&e).ok()),
@@ -346,11 +357,11 @@ pub fn open(v: &View<'_>) -> std::result::Result<Vec<(String, RunIs)>, DbError> 
     v.all(
         "SELECT r.id, p.name, r.branch, r.asked, r.until, r.facts, r.why, r.end,
                 0, r.closing IS NOT NULL, r.taken IS NOT NULL,
-                (SELECT name FROM accounts WHERE id = r.runner), r.wish, a.name
+                (SELECT name FROM accounts WHERE id = r.runner), r.wish, r.more, a.name
          FROM runs AS r JOIN repositories AS p ON p.id = r.repository
          JOIN accounts AS a ON a.id = r.account WHERE r.over IS NULL ORDER BY r.id",
         (),
-        |r| Ok((r.get(13)?, is(r)?)),
+        |r| Ok((r.get(14)?, is(r)?)),
     )
 }
 
@@ -491,6 +502,12 @@ fn start(
         )
     };
     record::add(tx, &l, Outcome::Done, None, 1)?;
+    // Each account has room for so many: nobody pushes out another's.
+    tx.run(
+        "DELETE FROM run_notes WHERE run IN
+         (SELECT id FROM runs WHERE account = ?1 AND over IS NOT NULL ORDER BY id DESC LIMIT -1 OFFSET ?2)",
+        (w.account, NOTES_OF - 1),
+    )?;
     Ok(id)
 }
 
@@ -681,6 +698,101 @@ fn order(tx: &Tx<'_>, id: i64) -> Result<Option<RunOrder>> {
         let wish = serde_json::from_str(&wish).ok()?;
         Some(RunOrder { wish, ..o })
     }))
+}
+
+// ---- its transcript ----
+
+/// From byte `at` on, the transcript of `run` is `text`, by the word of its
+/// runner. False: that is not where it can go on.
+fn noted(
+    tx: &Tx<'_>,
+    runner: i64,
+    run: i64,
+    at: u64,
+    text: &str,
+) -> std::result::Result<Option<bool>, DbError> {
+    let its = tx.one(
+        "SELECT 1 FROM runs WHERE id = ?1 AND runner = ?2 AND over IS NULL",
+        (run, runner),
+        |_| Ok(()),
+    )?;
+    if its.is_none() {
+        return Ok(None);
+    }
+    let from = i64::try_from(at).unwrap_or(i64::MAX);
+    let fits = from.saturating_add(text.len() as i64) <= NOTED as i64;
+    // Where a piece ended, or not at all: asked again, it is the same.
+    let before = tx.one(
+        "SELECT at + bytes FROM run_notes WHERE run = ?1 AND at < ?2 ORDER BY at DESC LIMIT 1",
+        (run, from),
+        |r| r.get::<_, i64>(0),
+    )?;
+    let ends = before.unwrap_or(0) == from;
+    let room = from == 0
+        || tx
+            .one(
+                "SELECT 1 FROM run_notes WHERE run = ?1 AND at < ?2 LIMIT 1 OFFSET ?3",
+                (run, from, PIECES - 1),
+                |_| Ok(()),
+            )?
+            .is_none();
+    if !fits || !ends || !room {
+        return Ok(Some(false));
+    }
+    tx.run(
+        "DELETE FROM run_notes WHERE run = ?1 AND at >= ?2",
+        (run, from),
+    )?;
+    if !text.is_empty() {
+        tx.run(
+            "INSERT INTO run_notes (run, at, text, bytes) VALUES (?1, ?2, ?3, ?4)",
+            (run, from, text, text.len() as i64),
+        )?;
+    }
+    Ok(Some(true))
+}
+
+/// The transcript of `run` from byte `from` on, as much as one answer holds.
+/// `None`: it was rewritten, and no piece begins there any more.
+fn notes(v: &View<'_>, run: i64, from: u64) -> std::result::Result<Option<RunNotes>, DbError> {
+    let from = i64::try_from(from).unwrap_or(i64::MAX);
+    let total: i64 = v
+        .one(
+            "SELECT at + bytes FROM run_notes WHERE run = ?1 ORDER BY at DESC LIMIT 1",
+            [run],
+            |r| r.get(0),
+        )?
+        .unwrap_or(0);
+    let all: Vec<(i64, String)> = v.all(
+        "SELECT at, text FROM run_notes WHERE run = ?1 AND at >= ?2 ORDER BY at LIMIT 1000",
+        (run, from),
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    if all.first().map_or(total, |p| p.0) != from {
+        return Ok(None);
+    }
+    let mut text = String::new();
+    for (_, t) in all {
+        if text.len() + t.len() > SAID {
+            break;
+        }
+        text += &t;
+    }
+    Ok(Some(RunNotes {
+        text,
+        total: total as u64,
+    }))
+}
+
+/// Transcripts of runs that are over for long go, some at a time.
+pub(crate) fn forget_notes(tx: &Tx<'_>) -> std::result::Result<(), DbError> {
+    let long = i64::try_from(NOTES_FOR.as_millis()).unwrap_or(i64::MAX);
+    tx.run(
+        "DELETE FROM run_notes WHERE run IN (SELECT DISTINCT n.run FROM run_notes AS n
+         JOIN runs AS r ON r.id = n.run WHERE r.over < ?1 LIMIT 50)",
+        [now_ms() - long],
+    )?;
+    Ok(())
 }
 
 // ---- the messages ----
@@ -979,6 +1091,43 @@ impl Conn {
                 let answer = self.run_ask(s, run, n, &text).await?;
                 self.say(Packet::Answer, s, &RunSaid { text: answer }).await
             }
+            Ask::RunRead { run, from } => {
+                let w = self.whole(s).await?;
+                let read = self.work(s, move |h| {
+                    Ok(h.db.read("transcript", |v| match look(v, &w, run)? {
+                        None => Ok::<_, DbError>(None),
+                        Some(_) => Ok(Some(notes(v, run, from)?)),
+                    })?)
+                });
+                let Some(n) = read.await?.ok_or_else(|| none(s))? else {
+                    let why = "it was rewritten meanwhile: read it from the beginning";
+                    return Err(Bye::No(s, Fault::new(FaultKind::Refused, why)));
+                };
+                self.say(Packet::Answer, s, &n).await
+            }
+            Ask::RunNoted {
+                here,
+                run,
+                at,
+                text,
+            } => {
+                let w = self.runner(s, &here, None).await?;
+                if text.len() > SAID {
+                    return Self::refuse(s, "a piece of a transcript is 400 KB at most");
+                }
+                let done = self
+                    .work(s, move |h| {
+                        Ok(h.db
+                            .write("transcript", Duration::from_secs(10), move |tx| {
+                                noted(tx, w.account, run, at, &text)
+                            })?)
+                    })
+                    .await?;
+                if !done.ok_or_else(|| none(s))? {
+                    return Self::refuse(s, "a transcript goes on where it ends, to 1 MB at most");
+                }
+                self.say(Packet::Answer, s, &json!({ "ok": true })).await
+            }
             Ask::RunTake {
                 here,
                 after,
@@ -991,16 +1140,25 @@ impl Conn {
                     .await?;
                 self.say(Packet::Answer, s, &o).await
             }
-            Ask::RunBegan { here, run, facts } => {
+            Ask::RunBegan {
+                here,
+                run,
+                facts,
+                more,
+            } => {
                 let w = self.runner(s, &here, None).await?;
                 if facts.len() > 2 * TASK {
                     return Self::refuse(s, "this is too long");
                 }
+                if more.len() > 10 || !more.iter().all(|m| sc::ring::is_name(m)) {
+                    return Self::refuse(s, "these are no names of tools");
+                }
+                let more = json!(more).to_string();
                 self.work(s, move |h| {
                     Ok(h.db.write("run began", Duration::from_secs(10), move |tx| {
                         tx.run(
-                            "UPDATE runs SET facts = ?3 WHERE id = ?1 AND runner = ?2 AND over IS NULL",
-                            (run, w.account, facts),
+                            "UPDATE runs SET facts = ?3, more = ?4 WHERE id = ?1 AND runner = ?2 AND over IS NULL",
+                            (run, w.account, facts, more),
                         )
                     })?)
                 })

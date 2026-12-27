@@ -44,7 +44,9 @@ names. So:
   ([as secrets are](environment.md#two-halves)): a repository cannot bring
   one. If another program comes first on your PATH, you are asked again.
 - **An agent cannot say yes for you.** In its own run it needs none, because
-  the server is in its sandbox there.
+  the server is in its sandbox there. In a run on a
+  [host's runner](runs.md#what-a-run-gets) it has those that the runner's owner
+  named.
 
 On **Linux with bubblewrap** a server works in
 [the sandbox](environment.md#the-sandbox): it reads the system, your tools

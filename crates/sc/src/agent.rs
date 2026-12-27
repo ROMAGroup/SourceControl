@@ -2459,10 +2459,12 @@ pub fn note_call(
     let hide = hide_of(r, &l, &[]);
     let mut l = serde_json::json!({
         "time": now(), "tool": tool, "asked": asked, "ok": ok,
-        "answer": shortened(said, 2000),
+        // Hidden first: half a secret is not known for one.
+        "answer": shortened(&hide.text(said), 2000),
     });
-    // The one place where a secret is handed over.
-    if tool == "env_set" && asked["kind"] == "secret" {
+    // The one place where a secret is handed over. One that was refused may
+    // have been meant as one, by a `kind` that there is not.
+    if tool == "env_set" && (!ok || asked["kind"] == "secret") && !asked["value"].is_null() {
         l["asked"]["value"] = "(left out)".into();
     }
     let line = hide.text(&format!("{l}\n"));

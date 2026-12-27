@@ -17,6 +17,7 @@ use sc::github::{Hub, Kind, RepoName, Spec};
 use sc::jobs::{self, Job, State};
 use sc::origin::{self, GetOpts};
 use sc::repo::{By, CommitOpts, Repo};
+use sc::runner::Given;
 use sc::web::{self, for_agent};
 use serde_json::{Map, Value, json};
 use std::cell::RefCell;
@@ -24,6 +25,8 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
@@ -66,8 +69,11 @@ struct Server {
     seen: RefCell<BTreeMap<String, String>>,
     /// The language servers it asked something, once it did.
     language: RefCell<Option<Asker>>,
-    /// Its harness is on another computer (docs/runs.md).
-    away: bool,
+    /// Its harness is on another computer (docs/runs.md): what the owner of
+    /// this one gives such runs.
+    away: Option<Given>,
+    /// Somebody ends the run, and a tool that waits is to stop waiting.
+    ending: Arc<AtomicBool>,
     /// The program it debugs, or did.
     debug: RefCell<Option<Hand>>,
 }
@@ -102,8 +108,10 @@ pub struct Shape {
     full: bool,
     /// Commands are started here.
     commands: bool,
-    /// Language servers are asked here, and programs debugged.
+    /// Language servers are asked here.
     language: bool,
+    /// Programs are debugged here.
+    debug: bool,
     files: bool,
     web: bool,
     github: bool,
@@ -112,14 +120,22 @@ pub struct Shape {
 impl Shape {
     /// Of a run on a host's runner. Its runner may have closed more: then a
     /// tool says so.
-    pub fn there(confined: bool, web: Option<&str>, github: Option<&str>) -> Shape {
+    /// `more`: the tools it has besides, as its runner says.
+    pub fn there(
+        confined: bool,
+        web: Option<&str>,
+        github: Option<&str>,
+        more: &[String],
+    ) -> Shape {
+        let has = |n: &str| more.iter().any(|m| m == n);
         Shape {
             here: true,
             in_run: true,
             open: true,
             full: !confined,
             commands: !confined,
-            language: false,
+            language: has("language"),
+            debug: has("debug"),
             files: true,
             web: web != Some("off"),
             github: github != Some("off"),
@@ -263,6 +279,8 @@ fn tools_for(t: &Shape) -> Vec<Value> {
                 &["path"],
             ),
         );
+    }
+    if t.full && t.commands && t.debug {
         add(
             "debug",
             false,
@@ -732,9 +750,10 @@ impl Server {
             open: self.run.as_ref().is_some_and(|r| r.open),
             full: self.full()?,
             commands: self.no_commands().is_none(),
-            // No person is there who could say yes to one (docs/language.md),
-            // and debugging on another computer is not built (docs/debug.md).
-            language: !self.away,
+            // No person is there who could say yes to one: the runner's owner
+            // did before, or there is none (T614).
+            language: self.away.as_ref().is_none_or(|g| !g.language.is_empty()),
+            debug: self.away.as_ref().is_none_or(|g| g.debug),
             files: self.files,
             web: a.web != Web::Off,
             github: a.github != Github::Off,
@@ -907,7 +926,7 @@ impl Server {
                         if self.run.is_none() {
                             s.limits = self.limits.clone();
                         }
-                        none.insert(Hand::new(s)?)
+                        none.insert(Hand::new(s, self.ending.clone())?)
                     }
                 };
                 if a.get("stop_at").is_some() {
@@ -932,7 +951,8 @@ impl Server {
                         if self.run.is_none() {
                             at.run = Some(self.limits.clone());
                         }
-                        none.insert(Asker::new(at)?)
+                        at.only = self.away.as_ref().map(|g| g.language.clone());
+                        none.insert(Asker::new(at, self.ending.clone())?)
                     }
                 };
                 let root = self.root()?;
@@ -1136,6 +1156,9 @@ impl Server {
             }
             "finish" => {
                 let r = self.run.as_ref().ok_or("there is no run to finish")?;
+                // They run the project's code, which could change it between its
+                // tests and its commit (T616).
+                drop((self.language.take(), self.debug.take()));
                 let v = if r.private { vault_opt()? } else { None };
                 let repo = Repo::open(&r.repo)?;
                 match agent::close(
@@ -1659,7 +1682,8 @@ fn server(run: Option<&str>, files: bool, commands: Option<bool>, who: &Who) -> 
                 closed: None,
                 seen: RefCell::default(),
                 language: RefCell::default(),
-                away: false,
+                away: None,
+                ending: Arc::default(),
                 debug: RefCell::default(),
                 run: Some(r),
             }
@@ -1686,7 +1710,8 @@ fn server(run: Option<&str>, files: bool, commands: Option<bool>, who: &Who) -> 
                 closed,
                 seen: RefCell::default(),
                 language: RefCell::default(),
-                away: false,
+                away: None,
+                ending: Arc::default(),
                 debug: RefCell::default(),
                 run: None,
                 root,
@@ -1726,9 +1751,15 @@ pub fn serve(run: Option<&str>, files: bool, commands: Option<bool>, who: &Who) 
 
 /// The tools of the open run `id`, for messages that come another way than
 /// [`serve`]'s: the answer to each, if it gets one.
-pub fn tools_of(id: &str) -> Res<impl Fn(&str) -> Option<String>> {
+/// `given`: what the owner of this computer lets them have besides. Once `ending`
+/// is set, none waits any more.
+pub fn tools_of(
+    id: &str,
+    given: Given,
+    ending: Arc<AtomicBool>,
+) -> Res<impl Fn(&str) -> Option<String>> {
     let mut s = server(Some(id), true, None, &Who::default())?;
-    s.away = true;
+    (s.away, s.ending) = (Some(given), ending);
     Ok(move |line: &str| s.line(line.as_bytes()).map(|v| v.to_string()))
 }
 
@@ -1756,7 +1787,7 @@ mod tests {
                 Ok(answer.to_string())
             };
             let mut far = Far {
-                shape: Shape::there(false, None, None),
+                shape: Shape::there(false, None, None, &[]),
                 call: &mut call,
                 said: 6,
                 mark: true,
@@ -1843,7 +1874,7 @@ mod tests {
     fn t469_the_other_computer_does_not_describe_its_tools() {
         let mut call = |_: u64, m: String| -> Res<String> { panic!("it was asked {m}") };
         let mut far = Far {
-            shape: Shape::there(true, Some("off"), None),
+            shape: Shape::there(true, Some("off"), None, &["language".into()]),
             call: &mut call,
             said: 0,
             mark: true,
@@ -1867,6 +1898,8 @@ mod tests {
             ("github_read", true),
             ("run", false),
             ("web_fetch", false),
+            // Its runner has one, but whoever started it wanted no commands.
+            ("language", false),
         ] {
             assert_eq!(names.iter().any(|x| x == n), there, "{n}");
         }
@@ -1901,7 +1934,8 @@ mod tests {
             files: false,
             seen: RefCell::default(),
             language: RefCell::default(),
-            away: false,
+            away: None,
+            ending: Arc::default(),
             debug: RefCell::default(),
         };
         for bad in ["..", "../x", "a/../../x", "/etc", "\\x", "C:\\x", "a:b"] {

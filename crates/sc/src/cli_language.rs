@@ -14,7 +14,9 @@ use std::io::{BufRead, IsTerminal, Read, Write};
 use std::path::Path;
 use std::process::ExitCode;
 use std::rc::Rc;
-use std::sync::mpsc::{Receiver, SyncSender, channel};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, channel};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -109,6 +111,7 @@ pub fn at(p: &Place, whose: Whose) -> Res<At> {
             Some(r) => Some(r.limits()?),
             None => None,
         },
+        only: None,
     })
 }
 
@@ -217,10 +220,12 @@ pub struct Asker {
     from: Receiver<Value>,
     works: Option<JoinHandle<()>>,
     n: u64,
+    /// Whoever asks does not wait any more.
+    ending: Arc<AtomicBool>,
 }
 
 impl Asker {
-    pub fn new(at: At) -> Res<Asker> {
+    pub fn new(at: At, ending: Arc<AtomicBool>) -> Res<Asker> {
         let (tx, from) = channel();
         let (ready, door) = channel();
         let works = std::thread::spawn(move || {
@@ -242,6 +247,7 @@ impl Asker {
             from,
             works: Some(works),
             n: 0,
+            ending,
         })
     }
 
@@ -252,7 +258,11 @@ impl Asker {
         self.door.send(Heard::Asked(v))?;
         loop {
             // Every question gets an answer: each has a limit of its own.
-            let a = self.from.recv()?;
+            let a = match self.from.recv_timeout(Duration::from_millis(200)) {
+                Ok(a) => a,
+                Err(RecvTimeoutError::Timeout) if !self.ending.load(SeqCst) => continue,
+                Err(e) => return Err(e.into()),
+            };
             if a["id"] == self.n {
                 return match a["error"].as_str() {
                     Some(e) => Err(e.into()),

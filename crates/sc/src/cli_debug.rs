@@ -13,6 +13,8 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -23,6 +25,8 @@ type Res<T = ExitCode> = Result<T, Box<dyn std::error::Error>>;
 const REQUEST_MAX: u64 = 1 << 20;
 /// Of what the program printed, kept until it is asked for.
 const OUTPUT_KEPT: usize = 64 << 10;
+/// A question has no limit here: each has one of its own where it goes.
+const FOREVER: Duration = Duration::from_secs(1 << 30);
 /// Of one stop, in text.
 const FRAMES_SHOWN: usize = 12;
 const LOCALS_SHOWN: usize = 60;
@@ -97,7 +101,7 @@ fn here(who: &Who) -> Res<Spec> {
 pub fn run(cmd: DebugCmd, who: &Who) -> Res {
     match cmd {
         DebugCmd::List { json } => {
-            let mut h = Hand::new(here(who)?)?;
+            let mut h = Hand::new(here(who)?, Arc::default())?;
             let a = h.ask("list", json!({}))?;
             if json {
                 println!(
@@ -228,10 +232,12 @@ pub struct Hand {
     pub lines: BTreeMap<String, Value>,
     /// Told of everything as it comes.
     hears: Option<Hears>,
+    /// Whoever asks does not wait any more.
+    ending: Arc<AtomicBool>,
 }
 
 impl Hand {
-    pub fn new(spec: Spec) -> Res<Hand> {
+    pub fn new(spec: Spec, ending: Arc<AtomicBool>) -> Res<Hand> {
         let (tx, from) = channel();
         let (ready, door) = channel();
         let works =
@@ -253,7 +259,23 @@ impl Hand {
             output: String::new(),
             lines: BTreeMap::new(),
             hears: None,
+            ending,
         })
+    }
+
+    /// What comes next, until then; an error once nobody waits.
+    fn next(&self, until: Instant) -> Result<Value, RecvTimeoutError> {
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            let r = self.from.recv_timeout(left.min(Duration::from_millis(200)));
+            match r {
+                Err(RecvTimeoutError::Timeout) if self.ending.load(SeqCst) => {
+                    return Err(RecvTimeoutError::Disconnected);
+                }
+                Err(RecvTimeoutError::Timeout) if Instant::now() < until => {}
+                r => return r,
+            }
+        }
     }
 
     fn take(&mut self, v: &Value) {
@@ -285,7 +307,7 @@ impl Hand {
         self.door.send(Heard::Asked(v))?;
         loop {
             // Every question gets an answer: each has a limit of its own.
-            let a = self.from.recv()?;
+            let a = self.next(Instant::now() + FOREVER)?;
             if a["id"] == self.n {
                 return match a["error"].as_str() {
                     Some(e) => Err(e.into()),
@@ -311,10 +333,7 @@ impl Hand {
             if self.is("stopped") || self.is("ended") {
                 return Ok(true);
             }
-            match self
-                .from
-                .recv_timeout(until.saturating_duration_since(Instant::now()))
-            {
+            match self.next(until) {
                 Ok(v) => self.take(&v),
                 Err(RecvTimeoutError::Timeout) => return Ok(false),
                 Err(e) => return Err(e.into()),
@@ -624,7 +643,7 @@ fn go_through(
     (stops, limit, json): (u64, Duration, bool),
 ) -> Res {
     let work = spec.work.clone();
-    let mut h = Hand::new(spec)?;
+    let mut h = Hand::new(spec, Arc::default())?;
     h.hears = Some(Box::new(move |v: &Value| {
         let mut out = std::io::stdout().lock();
         let _ = if json {

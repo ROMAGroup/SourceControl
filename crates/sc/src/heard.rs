@@ -17,10 +17,11 @@
 use crate::repo::{
     By, FileLock, LockEvent, QueueEntry, QueueStatus, check_branch_name, check_stored_path, is_id,
 };
+use crate::sync::NOTED;
 use crate::sync::{
     BranchAt, Changed, Fetched, LanderIs, LockLog, Locks, Pushed, QueueLog, QueuePart, Ready, Refs,
-    Repositories, RunEnd, RunIs, RunNext, RunOrders, RunSaid, Signed, TokenLine, Took, Upload,
-    Welcome,
+    Repositories, RunEnd, RunIs, RunNext, RunNotes, RunOrders, RunSaid, Signed, TokenLine, Took,
+    Upload, Welcome,
 };
 use crate::text::plain;
 use serde::de::DeserializeOwned;
@@ -307,6 +308,7 @@ impl Answer for RunIs {
         self.state = account(&self.state);
         self.runner = self.runner.map(|r| account(&r));
         self.facts = self.facts.map(|b| lines(&b));
+        self.more.retain(|m| crate::ring::is_name(m));
         self.web = self.web.map(|w| account(&w));
         self.github = self.github.map(|g| account(&g));
         self.why = self.why.map(|w| plain(&w, NOTE));
@@ -321,6 +323,15 @@ impl Answer for RunSaid {
     fn heard(self) -> Result<Self, &'static str> {
         let one = self.text.as_ref().is_none_or(|t| !t.contains(['\n', '\r']));
         right(one, "a message that is more than one")?;
+        Ok(self)
+    }
+}
+
+/// JSON again: whoever shows it takes it apart, and cleans it then.
+impl Answer for RunNotes {
+    fn heard(self) -> Result<Self, &'static str> {
+        let fits = self.text.len() <= NOTED && self.total <= NOTED as u64;
+        right(fits, "a transcript that is too long")?;
         Ok(self)
     }
 }
@@ -374,6 +385,14 @@ mod tests {
         for bad in ["\u{1b}[2Jann", "ann\nbob", "", "\u{202e}ann"] {
             assert_eq!(said(bad), None, "{bad:?}");
         }
+    }
+
+    /// T614: which tools a run has besides is a host's word too.
+    #[test]
+    fn t614_what_a_run_has_besides_are_names() {
+        let v = json!({ "run": 1, "repository": "g", "branch": "agent/x", "state": "working",
+            "asked": 1, "more": ["language", "\u{1b}[2J", "a\nb", "", "debug"] });
+        assert_eq!(heard::<RunIs>(v).unwrap().more, ["language", "debug"]);
     }
 
     /// T410: words lose what does harm and nothing else; data is refused, never
