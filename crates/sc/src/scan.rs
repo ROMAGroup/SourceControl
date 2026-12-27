@@ -1035,11 +1035,9 @@ fn addresses(block: &[u8], from: usize, until: usize, mut found: impl FnMut(usiz
         // digits too: a match is always inside one.
         let start = i;
         let (mut dots, mut ascii) = (0, true);
-        while let Some(b) = block.get(i)
-            && (b.is_ascii_digit() || *b == b'.' || !b.is_ascii())
-        {
-            dots += usize::from(*b == b'.');
-            ascii &= b.is_ascii();
+        while i < block.len() && matches!(block[i], b'0'..=b'9' | b'.' | 0x80..) {
+            dots += usize::from(block[i] == b'.');
+            ascii &= block[i] < 0x80;
             i += 1;
         }
         let end = i;
@@ -1095,15 +1093,17 @@ fn quad(run: &[u8]) -> Option<([u32; 4], usize)> {
         if n > 0 {
             i += usize::from(*run.get(i)? == b'.');
         }
-        let len = run[i..].iter().take(4).take_while(|b| b.is_ascii_digit());
-        let len = len.count();
-        if !(1..=3).contains(&len) {
+        let from = i;
+        while i < run.len() && run[i].is_ascii_digit() {
+            if i == from + 3 {
+                return None;
+            }
+            *part = *part * 10 + u32::from(run[i] - b'0');
+            i += 1;
+        }
+        if i == from {
             return None;
         }
-        for b in &run[i..i + len] {
-            *part = *part * 10 + u32::from(b - b'0');
-        }
-        i += len;
     }
     Some((q, i))
 }

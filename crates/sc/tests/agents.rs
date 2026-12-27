@@ -3,6 +3,8 @@
 //! agent's work either lands or is refused cleanly. Nothing is lost or mixed
 //! up. Attack names (`t8x_...`) match docs/security/threat-model.md.
 
+mod long;
+
 use sc::repo::{By, CommitOpts, Repo, RepoError};
 use std::fs;
 use std::path::Path;
@@ -522,10 +524,7 @@ fn t89_a_freeze_stops_landings_even_fast_forwards() {
 fn t90_a_fast_forward_landing_does_not_walk_the_whole_history() {
     fn repo(n: usize) -> Two {
         let t = two("public **\n", &[("x", "1\n")]);
-        for i in 0..n {
-            fs::write(t.ra.join("x"), format!("{i}\n")).unwrap();
-            commit(&t.a, "h", agent(1));
-        }
+        long::history(&t.ra, "x", n);
         t.a.push(&t.h, "main", &agent(1), None, None).unwrap();
         t.a.switch("next", None, true, &agent(1)).unwrap();
         t

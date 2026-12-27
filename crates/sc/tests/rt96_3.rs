@@ -1,6 +1,8 @@
 //! Third review of #96, by a separate session: private files.
 #![cfg(unix)]
+mod beside;
 mod common;
+use beside::{pairs, side_by_side};
 use common::hub::{Hub, git, put};
 use common::{ok, text};
 use std::fs;
@@ -95,71 +97,75 @@ fn open(d: &Path, needle: &str) -> Vec<PathBuf> {
 /// takes them in for anyone to read.
 #[test]
 fn rv96_33_files_never_stored_become_public_with_a_pull() {
-    let mut bad = vec![];
-    for way in [
-        "github pull",
-        "github pull after a rewrite",
-        "sc pull",
-        "switch",
-        "merge with work of mine",
-    ] {
-        for class in ["never", "private"] {
-            let rules = format!("public **\n{class} local/**\n");
-            let w = W::new(&[("a.rs", b"a\n"), (".sc-visibility", rules.as_bytes())]);
-            w.up(&[("b.rs", b"b\n")], "b");
-            let host = w.top.join("host");
-            fs::create_dir_all(&host).unwrap();
-            ok(w.hub.net.sc(&host).args(["init", "--bare"]));
-            w.sc(&host, false, &["github", "connect", "ann/engine"]);
-            w.sc(&host, false, &["github", "pull"]);
-            let d = if way == "sc pull" {
-                w.sc(&w.top, false, &["clone", "host", "mine"]);
-                w.top.join("mine")
-            } else {
-                let d = w.fresh("mine");
-                w.sc(&d, false, &["github", "connect", "ann/engine"]);
+    let cases = pairs(
+        &[
+            "github pull",
+            "github pull after a rewrite",
+            "sc pull",
+            "switch",
+            "merge with work of mine",
+        ],
+        &["never", "private"],
+    );
+    let bad = side_by_side(cases, |(way, class)| {
+        let mut bad = vec![];
+        let rules = format!("public **\n{class} local/**\n");
+        let w = W::new(&[("a.rs", b"a\n"), (".sc-visibility", rules.as_bytes())]);
+        w.up(&[("b.rs", b"b\n")], "b");
+        let host = w.top.join("host");
+        fs::create_dir_all(&host).unwrap();
+        ok(w.hub.net.sc(&host).args(["init", "--bare"]));
+        w.sc(&host, false, &["github", "connect", "ann/engine"]);
+        w.sc(&host, false, &["github", "pull"]);
+        let d = if way == "sc pull" {
+            w.sc(&w.top, false, &["clone", "host", "mine"]);
+            w.top.join("mine")
+        } else {
+            let d = w.fresh("mine");
+            w.sc(&d, false, &["github", "connect", "ann/engine"]);
+            w.sc(&d, false, &["github", "pull"]);
+            d
+        };
+        if way.starts_with("merge") {
+            put(&d, &[("mine.rs", b"mine\n")]);
+            w.sc(&d, false, &["commit", "-m", "mine"]);
+        }
+        put(&d, &[("local/plan.txt", b"SECRETPLAN\n")]);
+        w.sc(&d, false, &["status"]);
+        if way.contains("rewrite") {
+            w.rewrite(&[(".sc-visibility", b"public **\n")], "open all");
+        } else {
+            w.up(&[(".sc-visibility", b"public **\n")], "open all");
+        }
+        match way {
+            "sc pull" => {
+                w.sc(&host, false, &["github", "pull"]);
+                w.sc(&d, false, &["pull", "github/main"]);
+                w.sc(&d, false, &["merge", "github/main"]);
+            }
+            "switch" => {
+                w.sc(&d, false, &["github", "pull", "--no-merge"]);
+                w.sc(&d, false, &["switch", "github/main"]);
+                w.sc(&d, false, &["switch", "-c", "work"]);
+            }
+            _ => {
                 w.sc(&d, false, &["github", "pull"]);
-                d
-            };
-            if way.starts_with("merge") {
-                put(&d, &[("mine.rs", b"mine\n")]);
-                w.sc(&d, false, &["commit", "-m", "mine"]);
-            }
-            put(&d, &[("local/plan.txt", b"SECRETPLAN\n")]);
-            w.sc(&d, false, &["status"]);
-            if way.contains("rewrite") {
-                w.rewrite(&[(".sc-visibility", b"public **\n")], "open all");
-            } else {
-                w.up(&[(".sc-visibility", b"public **\n")], "open all");
-            }
-            match way {
-                "sc pull" => {
-                    w.sc(&host, false, &["github", "pull"]);
-                    w.sc(&d, false, &["pull", "github/main"]);
-                    w.sc(&d, false, &["merge", "github/main"]);
-                }
-                "switch" => {
-                    w.sc(&d, false, &["github", "pull", "--no-merge"]);
-                    w.sc(&d, false, &["switch", "github/main"]);
-                    w.sc(&d, false, &["switch", "-c", "work"]);
-                }
-                _ => {
-                    w.sc(&d, false, &["github", "pull"]);
-                }
-            }
-            w.sc(&d, false, &["status"]);
-            put(&d, &[("new.txt", b"new\n")]);
-            w.sc(&d, false, &["commit", "-m", "after"]);
-            let o = open(&d.join(".sc"), "SECRETPLAN");
-            let s = format!("=== {way}, {class}: {o:?}\n{}", w.said.borrow());
-            if std::env::var_os("SAY").is_some() {
-                eprintln!("{s}");
-            }
-            if !o.is_empty() {
-                bad.push(s);
             }
         }
-    }
+        w.sc(&d, false, &["status"]);
+        put(&d, &[("new.txt", b"new\n")]);
+        w.sc(&d, false, &["commit", "-m", "after"]);
+        let o = open(&d.join(".sc"), "SECRETPLAN");
+        let s = format!("=== {way}, {class}: {o:?}\n{}", w.said.borrow());
+        if std::env::var_os("SAY").is_some() {
+            eprintln!("{s}");
+        }
+        if !o.is_empty() {
+            bad.push(s);
+        }
+        bad
+    })
+    .concat();
     assert!(bad.is_empty(), "{} bad\n{}", bad.len(), bad.join("\n"));
 }
 

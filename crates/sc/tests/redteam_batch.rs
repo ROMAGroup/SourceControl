@@ -3,8 +3,10 @@
 //! `rb_*`: attacks; `rb_h_*`: attacks that held. The attacks are shell
 //! scripts; on Windows they run in the `sh` that comes with Git.
 
+mod beside;
 mod queue_common;
 
+use beside::side_by_side;
 use queue_common::*;
 use sc::crypto::Key;
 use sc::gov;
@@ -763,7 +765,7 @@ fn rb_h_branches_that_hold_each_other() {
 /// steps of a search: good ones land, bad ones do not.
 #[test]
 fn rb_h_the_line_changes_between_the_steps_of_a_search() {
-    for seed in 1..=6u32 {
+    side_by_side(1..=6u32, |seed| {
         let mut q = Q::new(&rules());
         let mut x = seed;
         let mut next = |n: u32| {
@@ -806,7 +808,7 @@ fn rb_h_the_line_changes_between_the_steps_of_a_search() {
             assert_eq!((e.state, e.failed), (QueueState::Landed, 0), "{:?}", e.why);
         }
         q.main_always_worked();
-    }
+    });
 }
 
 /// A check that fails now and then, with lanes: nothing broken lands.
@@ -961,7 +963,8 @@ fn rb_13_an_edited_script_does_not_switch_off_a_neighbours_new_test() {
 /// Whichever two of several that all bring tests it is.
 #[test]
 fn rb_13_no_change_switches_off_the_new_test_of_any_ahead_of_it() {
-    for (first, later) in [(0, 1), (0, 4), (1, 2), (1, 3), (2, 3), (2, 4), (3, 4)] {
+    let two = [(0, 1), (0, 4), (1, 2), (1, 3), (2, 3), (2, 4), (3, 4)];
+    side_by_side(two, |(first, later)| {
         let mut q = Q::new(&format!("branch main\ncheck tests {CAN_SKIP}\n"));
         for i in 0..5 {
             let (t, says) = (format!("tests/t{i}.t"), format!("! test -e breaks-{i}\n"));
@@ -977,7 +980,7 @@ fn rb_13_no_change_switches_off_the_new_test_of_any_ahead_of_it() {
             let landed = q.state(i + 1) == QueueState::Landed;
             assert_eq!(landed, i != later, "{first} {later}: {i}");
         }
-    }
+    });
 }
 
 /// Two that each bring a helper, of which one is enough to switch off the new
@@ -1172,7 +1175,7 @@ fn all_good_landed(q: &Q, good: &[u64], what: &str) {
 /// Lanes end in any order while people replace, take out, put first, pause.
 #[test]
 fn rb_h_17_a_line_that_never_stands_still() {
-    for seed in [3, 8] {
+    side_by_side([3, 8], |seed| {
         let mut dice = Dice(seed * 7919);
         let mut q = Q::new(SHAKY);
         let mut good = a_mixed_line(&mut q, &mut dice);
@@ -1220,7 +1223,7 @@ fn rb_h_17_a_line_that_never_stands_still() {
         t.join().unwrap();
         drain(&mut q.lander_with(several(3, 3), None).unwrap());
         all_good_landed(&q, &good, &format!("seed {seed}"));
-    }
+    });
 }
 
 /// `kill -9` at any moment, again and again.

@@ -32,7 +32,9 @@ fn write_obj(root: &Path, kind: &str, data: &[u8]) -> String {
     let id = sc::crypto::hex(blake3::hash(&full).as_bytes());
     let p = root.join(".sc/objects").join(&id[..2]);
     fs::create_dir_all(&p).unwrap();
-    fs::write(p.join(&id[2..]), full).unwrap();
+    if !p.join(&id[2..]).exists() {
+        fs::write(p.join(&id[2..]), full).unwrap();
+    }
     id
 }
 
@@ -123,6 +125,22 @@ impl Lab {
     /// Forge a commit (parents given) holding exactly `paths`.
     fn forge(&self, parents: &[&str], paths: &[&str]) -> String {
         let t = mk_tree(&self.root, paths, POLICY);
+        mk_commit(&self.root, parents, &t)
+    }
+
+    /// [`Lab::forge`] for the paths of commit `on` and some more at its top:
+    /// the same objects, without writing all of a large tree again.
+    fn forge_more(&self, parents: &[&str], on: &str, more: &[&str]) -> String {
+        let read = |kind: &str, id: &str| -> serde_json::Value {
+            let raw = fs::read(self.root.join(".sc/objects").join(&id[..2]).join(&id[2..]));
+            let raw = raw.unwrap();
+            serde_json::from_slice(&raw[format!("sc-{kind}\n").len()..]).unwrap()
+        };
+        let mut tree = read("tree", read("commit", on)["tree"].as_str().unwrap());
+        for p in more {
+            tree["files"][*p] = write_obj(&self.root, "blob", b"data").into();
+        }
+        let t = write_obj(&self.root, "tree", tree.to_string().as_bytes());
         mk_commit(&self.root, parents, &t)
     }
 
@@ -307,7 +325,10 @@ fn p_perf_many_paths_many_branches() {
     let extra: Vec<String> = (0..50).map(|i| format!("b{i}.txt")).collect();
     let mut tips = Vec::new();
     for (i, e) in extra.iter().enumerate() {
-        let t = l.forge(&[&m], &with(base.clone(), &[e.as_str()]));
+        let t = l.forge_more(&[&m], &m, &[e.as_str()]);
+        if i == 0 {
+            assert_eq!(t, l.forge(&[&m], &with(base.clone(), &[e.as_str()])));
+        }
         l.push(&format!("br{i}"), &t).unwrap();
         tips.push(t);
     }

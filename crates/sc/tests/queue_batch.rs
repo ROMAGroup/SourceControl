@@ -1,8 +1,10 @@
 //! Several changes tested as one, at the same time, and finding the one that
 //! breaks it (docs/queue.md). The promise is the same as for one.
 
+mod beside;
 mod queue_common;
 
+use beside::side_by_side;
 use queue_common::*;
 use sc::repo::{CommitOpts, LanderOpts, QueueEntry, QueueState, Repo, Step};
 use std::fs;
@@ -275,7 +277,14 @@ fn stand_in_check_that_meets() {
 #[test]
 fn t203_one_of_a_batch_changes_during_the_test() {
     for how in ["remove", "replace"] {
-        let mut q = Q::new(&format!("branch main\ncheck slow {}\n", sleep(2)));
+        // It lasts until the change is made; in `cmd`, long enough for that.
+        let dir = signals();
+        let go = dir.path().join("go");
+        let slow = match cfg!(windows) {
+            true => sleep(2),
+            false => format!("while ! test -e '{}'; do sleep 0.02; done", go.display()),
+        };
+        let mut q = Q::new(&format!("branch main\ncheck slow {slow}\n"));
         let all = put_many(&mut q, 3, &[]);
         let mut l = q.lander_with(several(8, 1), None).unwrap();
         let t = std::thread::spawn(move || (l.step().unwrap(), l));
@@ -292,6 +301,7 @@ fn t203_one_of_a_batch_changes_during_the_test() {
                 q.add("b1", &me);
             }
         }
+        fs::write(&go, "").unwrap();
         let (step, mut l) = t.join().unwrap();
         assert!(matches!(step, Step::Again { .. }), "{how}: {step:?}");
         assert_eq!(drain(&mut l), None);
@@ -327,8 +337,7 @@ fn a_conflict_inside_a_batch_blames_only_the_later_one() {
 /// the same come back.
 #[test]
 fn batches_decide_the_same_as_one_by_one() {
-    let mut ends = Vec::new();
-    for (batch, lanes) in [(1, 1), (4, 1), (3, 3)] {
+    let ends = side_by_side([(1, 1), (4, 1), (3, 3)], |(batch, lanes)| {
         let mut q = Q::new(&rules());
         // (From a small generator, so that every run is the same.)
         let mut x: u32 = 7;
@@ -349,8 +358,8 @@ fn batches_decide_the_same_as_one_by_one() {
         q.main_always_worked();
         let landed: Vec<bool> = (1..=14).map(|i| q.state(i) == QueueState::Landed).collect();
         assert!((1..=14).all(|i| q.state(i) != QueueState::Waiting));
-        ends.push(landed);
-    }
+        landed
+    });
     assert_eq!(ends[0], ends[1]);
     assert_eq!(ends[0], ends[2]);
 }

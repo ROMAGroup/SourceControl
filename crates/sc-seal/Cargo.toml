@@ -1,0 +1,10 @@
+[package]
+name = "sc-seal"
+version = "0.1.0"
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+description = "The two calls of the cipher that SourceControl seals data with, built optimised for tests too"
+
+[dependencies]
+chacha20poly1305 = "0.11.0"

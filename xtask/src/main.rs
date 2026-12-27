@@ -1054,6 +1054,7 @@ fn audit() -> Vec<Step> {
         "sc-host/src/lib.rs",
         "sc-host/src/main.rs",
         "sc-rights/src/lib.rs",
+        "sc-seal/src/lib.rs",
     ];
     steps.push(Step {
         name: "unsafe code forbidden",

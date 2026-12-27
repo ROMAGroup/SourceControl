@@ -4,6 +4,8 @@
 //! a CONFIRMED finding; a passing one is REFUTED. Needs `git` on PATH for
 //! the import tests only.
 
+mod long;
+
 use sc::repo::{By, CommitOpts, ImportOpts, Repo, RepoError};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -338,10 +340,7 @@ fn rp_10_a_long_journal_does_not_stall_branch_creation() {
         &[(".sc-governance", "branch main rel\n"), ("a", "0\n")],
     );
     let mut ids = vec![t.first.clone()];
-    for i in 1..1500 {
-        write(&t.ra, "a", &format!("{i}\n"));
-        ids.push(commit(&t.a, &format!("c{i}")));
-    }
+    ids.extend(long::history(&t.ra, "a", 1499));
     t.a.push(&t.h, "main", &person(), None, None).unwrap();
     let j = t.h.join(".sc/journal.jsonl");
     let mut s = fs::read_to_string(&j).unwrap();

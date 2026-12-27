@@ -8,7 +8,6 @@ description = "SourceControl: version control for AI agents first"
 
 [dependencies]
 blake3 = "1.8.9"
-chacha20poly1305 = "0.11.0"
 clap = { version = "4.6.10", features = ["derive"] }
 getrandom = "0.4.3"
 globset = "0.4.22"
@@ -20,6 +19,7 @@ regex-automata = { version = "0.4.18", default-features = false, features = ["st
 ring = "0.17.14"
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
 rustls-native-certs = "0.8.5"
+sc-seal = { path = "../sc-seal", version = "0.1.0" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.11.3"

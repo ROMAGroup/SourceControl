@@ -1183,7 +1183,6 @@ name = "sc"
 version = "0.1.0"
 dependencies = [
  "blake3",
- "chacha20poly1305",
  "clap",
  "filedescriptor",
  "getrandom 0.4.4",
@@ -1200,6 +1199,7 @@ dependencies = [
  "rustls",
  "rustls-native-certs",
  "sc-rights",
+ "sc-seal",
  "serde",
  "serde_json",
  "sha2",
@@ -1247,6 +1247,13 @@ version = "0.1.0"
 dependencies = [
  "tempfile",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "sc-seal"
+version = "0.1.0"
+dependencies = [
+ "chacha20poly1305",
 ]
 
 [[package]]

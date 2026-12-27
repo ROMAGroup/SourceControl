@@ -64,6 +64,12 @@ pub(super) struct Shape {
     good: bool,
 }
 
+impl Shape {
+    fn fits(&self) -> bool {
+        self.good && self.deep <= MAX_DEPTH && self.long <= LONGEST
+    }
+}
+
 /// Files in one commit at most, private ones not counted. Forty directories,
 /// each twice in the next, are a million million files in a few kilobytes, and
 /// whoever lists them runs out of memory.
@@ -83,11 +89,18 @@ impl Repo {
                 s.files
             )));
         }
-        if s.good && s.deep <= MAX_DEPTH && s.long <= LONGEST {
+        if s.fits() {
             return Ok(());
         }
         // Whole paths as names, as `sc` wrote them at first, or bad ones.
-        self.read_tree(tree).map(|_| ())
+        self.list_checked(tree).map(|_| ())
+    }
+
+    /// Whether nothing is wrong with `tree`. `false` says nothing: ask
+    /// [`Repo::list_checked`].
+    pub(super) fn is_sound(&self, tree: &str) -> bool {
+        self.shape(tree)
+            .is_ok_and(|s| s.files <= MOST_FILES && s.fits())
     }
 
     fn known_shape(&self, id: &str) -> Option<Shape> {
@@ -105,10 +118,10 @@ impl Repo {
             if self.known_shape(&id).is_some() {
                 continue;
             }
-            let t = self.read_tree_node(&id)?;
+            let t = self.tree_node(&id)?;
             if !inner_done {
                 stack.push((id, true));
-                stack.extend(t.dirs.into_values().map(|d| (d, false)));
+                stack.extend(t.dirs.values().map(|d| (d.clone(), false)));
                 continue;
             }
             let s = self.shape_of(&t)?;
@@ -119,7 +132,10 @@ impl Repo {
 
     /// [`Repo::shape`] of a directory; those in it are known.
     fn shape_of(&self, t: &Tree) -> Result<Shape> {
-        let good = |n: &String| !n.contains('/') && check_stored_path(n).is_ok();
+        // [`check_stored_path`] for one name.
+        let good = |n: &String| {
+            !n.contains('/') && n.len() <= LONGEST && !has_unstorable(n) && !bad_component(n)
+        };
         let mut s = Shape {
             deep: 0,
             long: t.files.keys().map(String::len).max().unwrap_or(0),
@@ -145,6 +161,14 @@ impl Repo {
     /// Whether no two files of these directories, all at one place but for
     /// upper and lower case, have the same name there or below.
     fn apart(&self, of: &[Tree], depth: usize) -> Result<bool> {
+        // In one directory no two names are the same, so neither are they in
+        // lower case when all are in it, as most are.
+        let low = |n: &String| n.is_ascii() && !n.as_bytes().iter().any(u8::is_ascii_uppercase);
+        if let [t] = of
+            && t.files.keys().chain(t.dirs.keys()).all(low)
+        {
+            return Ok(true);
+        }
         let mut files = HashSet::new();
         let mut dirs: BTreeMap<String, Vec<&String>> = BTreeMap::new();
         for t in of {
@@ -266,7 +290,7 @@ mod tests {
                     .collect(),
             };
             let id = put(&r, &tree(&files, &dirs));
-            let long = r.read_tree(&id).map(|_| ()).map_err(|e| e.to_string());
+            let long = r.list_checked(&id).map(|_| ()).map_err(|e| e.to_string());
             let short = r.check_tree(&id).map_err(|e| e.to_string());
             assert_eq!(short, long, "{files:?} {dirs:?}");
             said[usize::from(long.is_ok())] += 1;
@@ -297,7 +321,7 @@ mod tests {
             let mut ok = 0;
             for _ in 0..most + 5 {
                 id = put(&r, &tree(&[], &[(name, &id)]));
-                let long = r.read_tree(&id).map(|_| ()).map_err(|e| e.to_string());
+                let long = r.list_checked(&id).map(|_| ()).map_err(|e| e.to_string());
                 assert_eq!(r.check_tree(&id).map_err(|e| e.to_string()), long);
                 ok += usize::from(long.is_ok());
             }

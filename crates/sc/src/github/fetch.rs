@@ -489,18 +489,38 @@ fn run(c: &mut Command, what: &str, input: Option<&[u8]>) -> Result<Vec<u8>> {
     )))
 }
 
-fn setting(dir: &Path, key: &str) -> Option<String> {
+/// The [`NETWORK_SETTINGS`] that are set, from one run of git: a program takes
+/// long to start on Windows.
+fn settings(dir: &Path) -> Vec<(String, String)> {
     let mut c = crate::started::program("git");
     c.current_dir(dir)
-        .args(["config", "--get", key])
+        .args(["config", "--null", "--get-regexp", "^http\\.[a-z]*$"])
         .env("GIT_DIR", dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let (child, _held) = running::start(&mut c).ok()?;
-    let out = child.wait_with_output().ok()?;
-    let v = String::from_utf8(out.stdout).ok()?.trim().to_string();
-    (out.status.success() && !v.is_empty()).then_some(v)
+    let ran = running::start(&mut c).and_then(|(child, _held)| child.wait_with_output());
+    match ran {
+        Ok(o) if o.status.success() => settings_in(&o.stdout),
+        _ => Vec::new(),
+    }
+}
+
+/// The same from what git says: each name in lower case, a new line and the
+/// value, then a zero byte. Of a name that is there twice the last one counts.
+fn settings_in(said: &[u8]) -> Vec<(String, String)> {
+    let mut last = BTreeMap::new();
+    for one in said.split(|b| *b == 0) {
+        let mut parts = one.splitn(2, |b| *b == b'\n');
+        let name = parts.next().unwrap_or_default().to_ascii_lowercase();
+        let value = std::str::from_utf8(parts.next().unwrap_or_default());
+        last.insert(name, value.unwrap_or_default().trim().to_string());
+    }
+    let of = |k: &&str| {
+        let v = last.get(k.to_ascii_lowercase().as_bytes())?;
+        (!v.is_empty()).then(|| (k.to_string(), v.clone()))
+    };
+    NETWORK_SETTINGS.iter().filter_map(of).collect()
 }
 
 /// Deletes a folder, and tries again while it is still there: a program that
@@ -627,12 +647,7 @@ impl Hub {
         ]);
         // In the environment, not on the command line: a proxy's address can
         // hold a password.
-        let mut set: Vec<(String, String)> = Vec::new();
-        for k in NETWORK_SETTINGS {
-            if let Some(v) = setting(dir, k) {
-                set.push((k.to_string(), v));
-            }
-        }
+        let mut set = settings(dir);
         // The certificate file this program itself trusts.
         for k in ["GIT_SSL_CAINFO", "SSL_CERT_FILE"] {
             if let Ok(v) = std::env::var(k)
@@ -1211,6 +1226,38 @@ mod tests {
         );
         assert!(e.unwrap_err().to_string().contains("took longer"));
         assert!(t.elapsed() < Duration::from_secs(10));
+    }
+
+    /// What one run of git says of all the settings is what it says when it is
+    /// asked for each.
+    #[test]
+    fn the_network_settings_are_those_that_git_names_one_by_one() {
+        let d = tempfile::tempdir().unwrap();
+        init_bare(d.path()).unwrap();
+        let config = d.path().join("config");
+        let start = std::fs::read_to_string(&config).unwrap();
+        for text in [
+            "",
+            "[http]\n\tproxy = http://u:p@one:1\n\tSSLCAINFO = /a b/c\u{e9}.pem\n",
+            "[http]\n\tproxy = one\n[HTTP]\n\tProxy = two\n\tsslBackend = x\n",
+            "[http]\n\tproxy = one\n\tproxy =\n\tschannelCheckRevoke\n",
+            "[http \"https://github.com\"]\n\tproxy = other\n[http]\n\tsslVerify = false\n",
+            "[http]\n\tschannelUseSSLCAInfo = \"  true \"\n\tproxy = \"a\\nb\"\n",
+        ] {
+            std::fs::write(&config, format!("{start}{text}")).unwrap();
+            let one = |k: &&str| {
+                let o = crate::started::program("git")
+                    .current_dir(d.path())
+                    .args(["config", "--get", k])
+                    .env("GIT_DIR", d.path())
+                    .output()
+                    .unwrap();
+                let v = String::from_utf8(o.stdout).unwrap().trim().to_string();
+                (o.status.success() && !v.is_empty()).then(|| (k.to_string(), v))
+            };
+            let each: Vec<_> = NETWORK_SETTINGS.iter().filter_map(one).collect();
+            assert_eq!(settings(d.path()), each, "{text}");
+        }
     }
 
     #[test]

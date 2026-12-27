@@ -2,8 +2,6 @@
 //! XChaCha20-Poly1305 (RustCrypto) for sealing, HKDF-SHA256 for subkeys and
 //! BLAKE3 (keyed mode) for private object ids. See `docs/security/crypto.md`.
 
-use chacha20poly1305::aead::{Aead, KeyInit, Payload};
-use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use hkdf::Hkdf;
 use sha2::Sha256;
 use zeroize::{Zeroize, ZeroizeOnDrop};
@@ -85,16 +83,7 @@ impl std::fmt::Debug for Key {
 pub fn seal(key: &Key, aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, CryptoError> {
     let mut nonce = [0u8; NONCE_LEN];
     getrandom::fill(&mut nonce).map_err(|_| CryptoError::Random)?;
-    let cipher = XChaCha20Poly1305::new_from_slice(&key.0).map_err(|_| CryptoError::KeyLength)?;
-    let ct = cipher
-        .encrypt(
-            &XNonce::from(nonce),
-            Payload {
-                msg: plaintext,
-                aad,
-            },
-        )
-        .map_err(|_| CryptoError::Open)?;
+    let ct = sc_seal::encrypt(&key.0, nonce, aad, plaintext).ok_or(CryptoError::Open)?;
     let mut out = Vec::with_capacity(1 + NONCE_LEN + ct.len());
     out.push(SEAL_VERSION);
     out.extend_from_slice(&nonce);
@@ -113,16 +102,7 @@ pub fn open(key: &Key, aad: &[u8], sealed: &[u8]) -> Result<Vec<u8>, CryptoError
     let nonce: [u8; NONCE_LEN] = sealed[1..1 + NONCE_LEN]
         .try_into()
         .map_err(|_| CryptoError::Open)?;
-    let cipher = XChaCha20Poly1305::new_from_slice(&key.0).map_err(|_| CryptoError::KeyLength)?;
-    cipher
-        .decrypt(
-            &XNonce::from(nonce),
-            Payload {
-                msg: &sealed[1 + NONCE_LEN..],
-                aad,
-            },
-        )
-        .map_err(|_| CryptoError::Open)
+    sc_seal::decrypt(&key.0, nonce, aad, &sealed[1 + NONCE_LEN..]).ok_or(CryptoError::Open)
 }
 
 /// A 32-byte object id.

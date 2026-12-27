@@ -284,7 +284,9 @@ fn t441_a_program_in_the_project_is_none() {
 /// nor what the person set for its programs, secrets included.
 #[test]
 fn t442_a_server_gets_nothing_the_project_chose() {
-    let k = Desk::new(HELLO).on();
+    let k = Desk::new("");
+    k.rules(&format!("{HELLO}{}", finds_nothing(&k)));
+    let k = k.on();
     k.write(".sc-env", "var PRELOAD=./evil.so\n");
     k.ok(&["env", "set", "--here", "TOY_LIB=./evil"]);
     let mut c = k.sc(&["env", "secret", "TOY_KEY"]);
@@ -657,12 +659,13 @@ fn t441_a_server_works_in_the_sandbox() {
     fs::write(&key, "x").unwrap();
     fs::create_dir(k.at("out")).unwrap();
     k.rules(&format!(
-        "start\nread {}\nread {}\nread {}\nwrite {}\nwrite {}\n{HELLO}",
+        "start\nread {}\nread {}\nread {}\nwrite {}\nwrite {}\n{HELLO}{}",
         k.at("p/a.toy").display(),
         key.display(),
         k.at("sc-home/language.json").display(),
         k.at("out/x").display(),
         k.at("sc-home/access").display(),
+        finds_nothing(&k),
     ));
     k.ok(&["language", "on", "toy", "--yes"]);
     assert_eq!(k.toy()["sandbox"], true);
@@ -729,10 +732,11 @@ fn t441_a_sandbox_is_not_made_of_what_its_server_left() {
     let own = own.pop().expect("its folder");
     let tmp = own.join("tmp");
     k.rules(&format!(
-        "start\nwrite {}\nwrite {}\nwrite {}\nwrite /var/tmp/x\n{HELLO}",
+        "start\nwrite {}\nwrite {}\nwrite {}\nwrite /var/tmp/x\n{HELLO}{}",
         own.join("x").display(),
         own.join("empty/x").display(),
         own.join("kept/x").display(),
+        finds_nothing(&k),
     ));
     let mut c = k.sc(&["language", "errors", "a.toy", "--seconds", "20"]);
     c.env("HOME", k.at(""));
@@ -761,6 +765,13 @@ fn finds(file: &str, version: u64, all: &str) -> String {
     format!(
         r#"say {{"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{{"uri":"{file}","version":{version},"diagnostics":[{all}]}}}}"#
     )
+}
+
+/// Says so of `a.toy` as soon as it is open. One that says nothing is waited
+/// for (8 seconds), which is not what these tests are about.
+fn finds_nothing(k: &Desk) -> String {
+    let all = finds(&uri(&k.at("p/a.toy")), 1, "");
+    format!("when \"method\":\"textDocument/didOpen\"\n{all}\n")
 }
 
 /// What a server finds after a change is said also when it is what the errors
