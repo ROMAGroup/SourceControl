@@ -2469,9 +2469,12 @@ fn without_values(
     const OUT: &str = "(left out)";
     // A line that it refused for what stands behind these is no secret's.
     const PLAIN: [&str; 7] = ["var", "path", "setup", "build", "test", "task", "cache"];
+    // More than one line is no entry, and only the first says what it is.
+    let line = asked["line"].as_str().map(str::trim);
+    let line = line.filter(|l| !l.contains(char::is_control));
     let plain = || {
-        let line = asked["line"].as_str().unwrap_or_default();
-        PLAIN.contains(&line.split_whitespace().next().unwrap_or_default())
+        let word = line.and_then(|l| l.split_whitespace().next());
+        word.is_some_and(|w| PLAIN.contains(&w))
     };
     let fields: &[&str] = match tool {
         "env_set" => &["kind", "name", "value"],
@@ -2492,10 +2495,16 @@ fn without_values(
                 if a.len() < all {
                     a.insert("others".into(), OUT.into());
                 }
-                if let Some(v) = a.get_mut("value")
-                    && (secret || !v.is_string())
-                {
-                    *v = OUT.into();
+                for (k, v) in a.iter_mut() {
+                    let right = match k.as_str() {
+                        "value" => !secret && v.is_string(),
+                        "line" => line.is_some(),
+                        "remove" => v.is_boolean(),
+                        _ => true,
+                    };
+                    if !right {
+                        *v = OUT.into();
+                    }
                 }
             }
             return (tool.into(), asked, said.into());
@@ -3445,6 +3454,20 @@ mod tests {
         }
         let k = kept("env_change", json!([format!("var W={S}")]), Call::Refused);
         assert!(!k.contains(S), "{k}");
+        // Nor on a second line. That is refused, but for an entry that is taken
+        // out: there the first word is all that counts, and it is done.
+        for line in [format!("var A=1\nsecret W={S}"), format!("build x\r{S}")] {
+            let q = json!({ "line": line, "remove": true });
+            let k = kept("env_change", q.clone(), Call::Refused);
+            assert!(!k.contains(S), "{line}: {k}");
+            let (_, a, _) = without_values("env_change", &q, Call::Done, "changed");
+            assert!(!a.to_string().contains(S), "{line}: {a}");
+        }
+        let odd = json!({ "line": "build x", "remove": S });
+        for how in [Call::Refused, Call::Done] {
+            let (_, a, _) = without_values("env_change", &odd, how, "");
+            assert!(a["line"] == "build x" && !a.to_string().contains(S), "{a}");
+        }
         let more = json!({ "line": "secret W", "value": S });
         let (_, a, _) = without_values("env_change", &more, Call::Done, "changed");
         assert!(a["line"] == "secret W" && !a.to_string().contains(S), "{a}");
