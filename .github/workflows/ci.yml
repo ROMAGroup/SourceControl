@@ -174,19 +174,14 @@ jobs:
             tee /dev/stderr | grep '^test result: ok. 2 passed'
           # A runner beside its host needs two users, so it is for root, and
           # its runs another disk than the host's.
+          # The other user has to come to `sc`, through a home folder that is
+          # closed to others.
+          chmod o+x "$HOME"
           (cd crates/sc-host && sudo env HOME=/root TMPDIR=/tmp PATH="$PATH" SC_TEST_BUILT=1 SC_TEST_BOX=must \
             "$tests" --exact t468_a_runner_beside_the_host_it_works_for --nocapture 2>&1) | tee /dev/stderr > beside.txt
           grep '^test result: ok. 1 passed' beside.txt
-          ! grep 'NOT RUN' beside.txt
-      - name: TEMPORARY what is denied
-        if: failure()
-        run: |
-          sudo apt-get install -y -q strace >/dev/null
-          tests=$(find "$PWD/target/debug" -name 'runner-*' -type f -executable -printf '%T@ %p\n' | sort -rn | head -n 1 | cut -d' ' -f2-)
-          cd crates/sc-host
-          sudo env HOME=/root TMPDIR=/tmp PATH="$PATH" SC_TEST_BUILT=1 SC_TEST_BOX=must strace -f -s 200 -o /tmp/st "$tests" --exact t468_a_runner_beside_the_host_it_works_for >/dev/null 2>&1 || true
-          sudo grep -n 'EACCES' /tmp/st | grep -v 'cgroup.*O_RDONLY' | cut -c1-260 | head -60
-          mount | grep shm; ls -ld /home/runner /home/runner/work "$PWD"; umask; sudo sh -c umask
+          if grep 'NOT RUN' beside.txt; then exit 1; fi
+          chmod o-x "$HOME"
       # The profile for the service alone, as docs/runs.md has it, with Ubuntu's
       # own back on: without it the service can make no sandbox in a sandbox.
       - name: the service's own AppArmor profile
