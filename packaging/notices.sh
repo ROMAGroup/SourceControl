@@ -25,13 +25,15 @@ SOFTWARE.'
 cargo fetch --locked --quiet
 meta=$(cargo metadata --locked --format-version 1)
 # All that is asked of a package, read once: to start jq for each took a minute
-# on Windows. A field ends at the character 31, which none of them holds.
+# on Windows. A field ends at the character 31 and a package at 30, which no
+# text of a person holds; a line can end in the middle of a field.
+facts=$(jq -j '.packages[] | ([.name + " " + .version, .license // "", .repository // "", .manifest_path,
+  ([.authors[] | sub(" *<.*"; "")] | join(", "))] | join("\u001f")), "\u001e"' <<<"$meta" | tr -d '\r')
 declare -A licenses pages manifests authors
-while IFS=$'\x1f' read -r id license page manifest people; do
+while IFS=$'\x1f' read -r -d $'\x1e' id license page manifest people; do
   [ -z "${manifests[$id]:-}" ] || { echo "Two packages are called $id" >&2; exit 1; }
   licenses[$id]=$license pages[$id]=$page manifests[$id]=$manifest authors[$id]=$people
-done < <(jq -r '.packages[] | [.name + " " + .version, .license // "", .repository // "", .manifest_path,
-  ([.authors[] | sub(" *<.*"; "")] | join(", "))] | join("\u001f")' <<<"$meta" | tr -d '\r')
+done <<<"$facts"
 
 echo "SourceControl contains this work of others."
 # "name v1.2.3", with "(folder)" behind it for packages of our own.

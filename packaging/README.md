@@ -47,6 +47,7 @@ On Linux `build.sh` works too, for systems no older than yours.
   entries and PATH folder there are: no code of ours runs.
 - `linux/install.sh` is the script in front of the packed files in the `.run`.
 - `notices.sh` collects the licences of what is compiled in; they go along.
+  `test/notices.sh` tests it, on every PR too.
 
 ## Test
 `platforms.yml` builds both after every merge, each night, and by hand

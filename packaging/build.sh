@@ -63,6 +63,7 @@ fi
 cp "target/release/sc$exe" "$files/"
 cp LICENSE "$files/"
 bash packaging/notices.sh >"$files/licenses/sc.txt"
+sha256sum "$files/licenses/sc.txt" # to see whether a change of that script changed it
 rust=$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html
 if [ -f "$rust" ]; then cp "$rust" "$files/licenses/rust-library.html"; fi
 
