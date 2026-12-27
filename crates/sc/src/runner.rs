@@ -26,6 +26,7 @@ use crate::{access, boxed};
 use access::Access;
 use group::Group;
 use serde::{Deserialize, Serialize};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
@@ -36,6 +37,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::{Duration, Instant};
+use tokio::sync::Notify;
 
 pub mod group;
 mod notes;
@@ -422,9 +424,20 @@ impl Line {
 
     /// Asks once. After a connection that broke, the next one is new.
     pub fn ask<T: crate::heard::Answer>(&mut self, ask: &Ask) -> Result<T> {
+        let r = self.ask_unless(ask, None);
+        r.unwrap_or_else(|| Err(bad("nobody waited for the answer")))
+    }
+
+    /// The same, or `None` as soon as `over` is told: then the connection goes
+    /// too, since the answer could still come on it.
+    fn ask_unless<T: crate::heard::Answer>(
+        &mut self,
+        ask: &Ask,
+        over: Option<&Notify>,
+    ) -> Option<Result<T>> {
         let kept = self.client.take().filter(|(_, t)| t.elapsed() < FRESH);
         let name = self.name.clone();
-        let (r, kept) = self.rt.block_on(async {
+        let asked = async {
             let mut c = match kept {
                 Some(c) => c,
                 None => match crate::remote::signed_in(&name).await {
@@ -443,6 +456,17 @@ impl Line {
                 }
                 Err(e) => (Err(e.into()), None),
             }
+        };
+        let (r, kept) = self.rt.block_on(async {
+            tokio::select! {
+                (r, kept) = asked => (Some(r), kept),
+                () = async {
+                    match over {
+                        Some(o) => o.notified().await,
+                        None => std::future::pending().await,
+                    }
+                } => (None, None),
+            }
         });
         self.client = kept;
         r
@@ -453,16 +477,27 @@ impl Line {
     pub fn ask_on<T: crate::heard::Answer>(
         &mut self,
         ask: &Ask,
-        mut on: impl FnMut() -> bool,
+        on: impl FnMut() -> bool,
     ) -> Result<T> {
+        let r = self.ask_on_unless(ask, on, None);
+        r.unwrap_or_else(|| Err(bad("nobody waited for the answer")))
+    }
+
+    /// The same, or `None` as soon as `over` is told.
+    fn ask_on_unless<T: crate::heard::Answer>(
+        &mut self,
+        ask: &Ask,
+        mut on: impl FnMut() -> bool,
+        over: Option<&Notify>,
+    ) -> Option<Result<T>> {
         let mut pause = Duration::from_millis(200);
         loop {
-            let e = match self.ask(ask) {
-                Ok(t) => return Ok(t),
+            let e = match self.ask_unless(ask, over)? {
+                Ok(t) => return Some(Ok(t)),
                 Err(e) => e,
             };
             let Some(least) = e.again().filter(|_| on()) else {
-                return Err(e);
+                return Some(Err(e));
             };
             std::thread::sleep(pause.max(least));
             pause = (pause * 2).min(Duration::from_secs(10));
@@ -869,6 +904,21 @@ impl All {
             .collect();
         all.iter().for_each(|(id, l)| f(*id, l));
     }
+
+    /// Does `f` with the run `id`, if it is there. Nobody else waits for that:
+    /// to end one can take a while, and the others have limits too.
+    fn with(&self, id: i64, f: impl FnOnce(&Live)) {
+        let run = locked(&self.runs).get(&id).cloned().flatten();
+        if let Some(l) = run {
+            f(&l);
+        }
+    }
+
+    /// Takes no more, and ends those there are.
+    fn stop(&self) {
+        self.stopping.store(true, SeqCst);
+        self.each(|_, l| l.end("the runner is being stopped"));
+    }
 }
 
 /// The folder in which this computer keeps what its runs need.
@@ -1110,7 +1160,7 @@ fn take<'s, 'e: 's>(
     runs: &'e Path,
     scope: &'s std::thread::Scope<'s, 'e>,
 ) -> Result<()> {
-    let stop = stop_asked();
+    let stop = stop_asked(all.clone());
     let mut line = Line::to(name)?;
     let mut said_away = false;
     // For the host: the lock says that the one before this is over.
@@ -1119,12 +1169,12 @@ fn take<'s, 'e: 's>(
     fs::write(&at, &here).map_err(|e| bad(e.to_string()))?;
     loop {
         if stop.try_recv().is_ok() {
-            all.stopping.store(true, SeqCst);
             tell("asked to stop: the runs here end, and their work goes to their branches");
         }
         let stopping = all.stopping.load(SeqCst);
         if stopping {
-            all.each(|_, l| l.end("the runner is being stopped"));
+            // One that began since, too.
+            all.stop();
         }
         let have: Vec<i64> = locked(&all.runs).keys().copied().collect();
         if stopping && have.is_empty() {
@@ -1161,14 +1211,10 @@ fn take<'s, 'e: 's>(
         *locked(heard) = Instant::now();
         after = None;
         for gone in &o.over {
-            if let Some(Some(l)) = locked(&all.runs).get(&gone.run).cloned() {
-                l.kill("the host ended it", !gone.discard);
-            }
+            all.with(gone.run, |l| l.kill("the host ended it", !gone.discard));
         }
         for (id, why) in &o.end {
-            if let Some(Some(l)) = locked(&all.runs).get(id).cloned() {
-                l.end(why);
-            }
+            all.with(*id, |l| l.end(why));
         }
         // The same until it is done; without this it would ask without a pause.
         if o.take.is_none() && !(o.end.is_empty() && o.over.is_empty()) {
@@ -1213,8 +1259,9 @@ fn take<'s, 'e: 's>(
     }
 }
 
-/// Hears when the system asks this program to stop.
-fn stop_asked() -> mpsc::Receiver<()> {
+/// Hears when the system asks this program to stop. The runs under way end at
+/// once then: [`take`] may be waiting for the host.
+fn stop_asked(all: Arc<All>) -> mpsc::Receiver<()> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -1232,6 +1279,7 @@ fn stop_asked() -> mpsc::Receiver<()> {
             #[cfg(not(unix))]
             let _ = tokio::signal::ctrl_c().await;
         });
+        all.stop();
         let _ = tx.send(());
     });
     rx
@@ -1259,17 +1307,23 @@ fn one(
         Err(e) => return (end("failed", format!("it could not begin: {e}")), None),
     };
     locked(&all.runs).insert(o.run, Some(live.clone()));
-    let mut opened = false;
+    let (mut opened, gone) = (false, Cell::new(false));
     let r = begin(name, s, o, &live).and_then(|(from, more)| {
         opened = true;
-        speak((name, here), o, &live, &from, more)
+        speak((name, here), o, &live, &from, more, &gone)
     });
     // Nothing of it goes on, however this ended.
     live.clear();
     // A host that ended it refuses what the run asks, and says on the other
     // line why, and whether its work is to go: which of them is first is luck.
+    // (Whoever ended its program has said so there before.)
     let until = Instant::now() + Duration::from_secs(5);
-    while r.is_err() && opened && locked(&live.killed).is_none() && Instant::now() < until {
+    while r.is_err()
+        && opened
+        && !gone.get()
+        && locked(&live.killed).is_none()
+        && Instant::now() < until
+    {
         std::thread::sleep(Duration::from_millis(50));
     }
     let killed = locked(&live.killed).clone();
@@ -1437,14 +1491,16 @@ fn given_now(began: &Settings, now: Settings) -> Result<Given> {
     }
 }
 
+/// What the program that has a run's tools says.
+struct Heard {
+    from: mpsc::Receiver<Told>,
+    /// It said its last word, or is gone.
+    over: Arc<Notify>,
+}
+
 /// Brings the repository, and starts the program that has the run's tools.
 /// Both in its group: what is in a repository is somebody else's as well.
-fn begin(
-    name: &str,
-    s: &Settings,
-    o: &RunOrder,
-    live: &Live,
-) -> Result<(mpsc::Receiver<Told>, Vec<String>)> {
+fn begin(name: &str, s: &Settings, o: &RunOrder, live: &Live) -> Result<(Heard, Vec<String>)> {
     let mut first = told_first(name, o, false)?;
     first.given = given_now(s, Settings::load()?)?;
     step("copy", name, o, live)?;
@@ -1455,23 +1511,28 @@ fn begin(
         let _ = live.tell(&Tell::End(why));
     }
     let (tx, rx) = mpsc::channel();
+    let over = Arc::new(Notify::new());
+    let tell = over.clone();
     std::thread::spawn(move || {
         loop {
             let mut l = Vec::new();
             // Our own program writes this, so a line is as long as it is.
             match from.read_until(b'\n', &mut l) {
                 Ok(1..) => {}
-                _ => return,
+                _ => break,
             }
             let Ok(t) = serde_json::from_slice(&l) else {
-                return;
+                break;
             };
-            if tx.send(t).is_err() {
-                return;
+            let last = matches!(t, Told::Over(_));
+            if tx.send(t).is_err() || last {
+                break;
             }
         }
+        drop(tx);
+        tell.notify_one();
     });
-    Ok((rx, more))
+    Ok((Heard { from: rx, over }, more))
 }
 
 /// In [`IN`]: the repository as the run got it. Its agent works in another copy.
@@ -1526,10 +1587,15 @@ fn speak(
     (name, here): (&str, &str),
     o: &RunOrder,
     live: &Live,
-    from: &mpsc::Receiver<Told>,
+    Heard { from, over }: &Heard,
     more: Vec<String>,
+    is_gone: &Cell<bool>,
 ) -> Result<RunEnd> {
-    let gone = || live.last_words();
+    // Its program is.
+    let gone = || {
+        is_gone.set(true);
+        live.last_words()
+    };
     let facts = match from.recv().map_err(|_| gone())? {
         Told::Began(b) => b,
         Told::Over(e) => return Ok(e),
@@ -1580,7 +1646,11 @@ fn speak(
             text: text.clone(),
         };
         let asked = Instant::now();
-        let next: RunNext = line.ask_on(&ask, on)?;
+        // Nobody waits for the host when there is nobody to tell.
+        let Some(next) = line.ask_on_unless(&ask, on, Some(over)) else {
+            continue;
+        };
+        let next: RunNext = next?;
         let (n, said) = match next.next {
             Some((n, _)) if n < done => {
                 return Err(bad("the host asked for something that was over"));
@@ -1747,6 +1817,42 @@ mod tests {
             me: "/bin/true".into(),
             hide: None,
         }
+    }
+
+    /// To end a run takes up to ten seconds, and the others have limits that are
+    /// looked at meanwhile: whoever works on one run holds up none of them.
+    #[test]
+    fn t468_who_ends_one_run_does_not_hold_up_the_others() {
+        let live = Live {
+            child: Mutex::default(),
+            to: Mutex::default(),
+            group: None,
+            dir: PathBuf::new(),
+            apart: Apart {
+                me: PathBuf::new(),
+                hide: None,
+            },
+            until: Instant::now(),
+            ending: Mutex::default(),
+            killed: Mutex::default(),
+        };
+        let all = All {
+            runs: Mutex::new([(1, Some(Arc::new(live))), (2, None)].into()),
+            stopping: AtomicBool::new(false),
+        };
+        let mut n = 0;
+        all.with(1, |_| {
+            n += 1;
+            assert!(all.runs.try_lock().is_ok());
+        });
+        all.each(|id, _| {
+            n += id;
+            assert!(all.runs.try_lock().is_ok());
+        });
+        assert_eq!(n, 2);
+        // One that has not begun, and one that is not there.
+        all.with(2, |_| unreachable!());
+        all.with(3, |_| unreachable!());
     }
 
     /// Nothing of a run is there any more when its work is brought: not even

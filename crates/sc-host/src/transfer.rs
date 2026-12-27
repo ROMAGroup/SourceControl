@@ -20,6 +20,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::sync::OwnedSemaphorePermit;
+use tokio::sync::broadcast::{self, error::RecvError};
 use tokio::time::timeout;
 
 /// The largest message of a push or pull: a list of what is offered.
@@ -695,6 +696,7 @@ impl Conn {
                 return Err(Bye::No(s, f));
             }
         };
+        let mut ended = self.h.workers.ended();
         self.h.workers.wake();
         let mut stopping = self.h.stopping.clone();
         let mut pause = Duration::from_millis(2);
@@ -717,9 +719,21 @@ impl Conn {
                     let f = Fault::new(FaultKind::Stopping, "the host is stopping; the push goes on after it: ask again in a minute");
                     return Err(Bye::Last(s, f));
                 }
+                () = its_end(&mut ended, job) => {}
                 () = tokio::time::sleep(pause) => {}
             }
             pause = (pause * 2).min(Duration::from_millis(200));
+        }
+    }
+}
+
+/// Until `job` ended, or may have.
+async fn its_end(ended: &mut broadcast::Receiver<i64>, job: i64) {
+    loop {
+        match ended.recv().await {
+            Ok(id) if id != job => {}
+            Err(RecvError::Closed) => std::future::pending().await,
+            Ok(_) | Err(RecvError::Lagged(_)) => return,
         }
     }
 }

@@ -19,11 +19,9 @@ use sc::sync::{Ask, Fault, FaultKind, Pushed, Upload};
 use sc_host::accounts::{self, Permission::*};
 use sc_host::limits::Rate;
 use sc_host::uploads;
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::Ordering::SeqCst;
 use std::time::Duration;
 use tokio::runtime::Runtime;
 
@@ -306,39 +304,6 @@ fn t390_a_history_has_as_many_records_as_it_has() {
     w.end();
 }
 
-/// Passes bytes on, and breaks every connection after `each` of them came from
-/// the host or went to it.
-fn breaks_every(port: u16, each: i64, broke: Arc<AtomicUsize>) -> u16 {
-    let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    let here = l.local_addr().unwrap().port();
-    std::thread::spawn(move || {
-        for a in l.incoming() {
-            let (Ok(a), Ok(b)) = (a, TcpStream::connect(("127.0.0.1", port))) else {
-                return;
-            };
-            let left = Arc::new(AtomicI64::new(each));
-            for (mut from, mut to) in [(a.try_clone().unwrap(), b.try_clone().unwrap()), (b, a)] {
-                let (left, broke) = (left.clone(), broke.clone());
-                std::thread::spawn(move || {
-                    let mut buf = [0; 8192];
-                    while let Ok(n @ 1..) = from.read(&mut buf) {
-                        if left.fetch_sub(n as i64, SeqCst) <= n as i64 {
-                            broke.fetch_add(1, SeqCst);
-                            break;
-                        }
-                        if to.write_all(&buf[..n]).is_err() {
-                            break;
-                        }
-                    }
-                    let _ = from.shutdown(std::net::Shutdown::Both);
-                    let _ = to.shutdown(std::net::Shutdown::Both);
-                });
-            }
-        }
-    });
-    here
-}
-
 /// On a line that breaks all the time, what came is not sent again: otherwise
 /// neither of these would ever end.
 #[test]
@@ -358,9 +323,9 @@ fn t390_records_go_on_where_a_broken_connection_left_them() {
         });
         write(&a, "checks", c, &more.collect::<Vec<_>>());
     }
-    let broke = Arc::new(AtomicUsize::new(0));
-    let port = breaks_every(w.h.at.port, 700_000, broke.clone());
-    let few = || vec![Duration::from_secs(1); 2];
+    let (port, line) = breaks_every(w.h.at.port, 700_000);
+    let broke = &line.broke;
+    let few = || vec![Duration::from_millis(20); 2];
     let far = w.through(&w.ada, port).with_pauses(few());
     far.push(&a, "main").unwrap();
     assert!(broke.load(SeqCst) >= 2, "it broke {broke:?} times");

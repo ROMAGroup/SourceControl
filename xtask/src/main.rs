@@ -166,14 +166,14 @@ fn filtered_to_nothing(line: &str) -> bool {
 /// test runs, each in a process of its own ([`run_each`]). Doc tests run after.
 ///
 /// `part`: only those tests. CI gives each part a job of its own, so that
-/// all of them keep to the time of one job.
-fn all_tests(part: Option<Part>) -> Step {
+/// all of them keep to the time of one job. `share`: only that share of it.
+fn all_tests(part: Option<Part>, share: Share) -> Step {
     let name = "tests";
     println!("\n==> {name}: cargo test --workspace, each test in a process of its own, then --doc");
     let started = Instant::now();
     let mut build = vec!["test", "--no-run", "--message-format=json"];
     let some = part
-        .map(|p| part_of_the_tests(Path::new("."), p))
+        .map(|p| part_of_the_tests(Path::new("."), p, share))
         .transpose();
     let some = match some {
         Ok(h) => h.unwrap_or_default(),
@@ -249,7 +249,7 @@ fn all_tests(part: Option<Part>) -> Step {
     let ran = run_each(&bins, cores);
     let mut outcome = ran.outcome();
     println!("{}", ran.said(started.elapsed()));
-    if part.is_none_or(Part::has_unit_tests) {
+    if part.is_none_or(Part::has_unit_tests) && share.nth == 1 {
         let mut doc = cargo();
         doc.args(["test", "--doc"]).args(Part::packages(part));
         let doc = run_tests(doc, "cargo");
@@ -267,9 +267,9 @@ fn all_tests(part: Option<Part>) -> Step {
 /// What cargo has to build for one part: linking a hundred test binaries
 /// takes a minute, and each part needs only its own. `root` is the
 /// workspace. Which packages: [`Part::packages`].
-fn part_of_the_tests(root: &Path, part: Part) -> std::io::Result<Vec<String>> {
+fn part_of_the_tests(root: &Path, part: Part, share: Share) -> std::io::Result<Vec<String>> {
     let mut args: Vec<String> = vec![];
-    if part.has_unit_tests() {
+    if part.has_unit_tests() && share.nth == 1 {
         args.extend(["--lib".into(), "--bins".into()]);
     }
     let mut dirs = vec![root.join("xtask")];
@@ -283,6 +283,7 @@ fn part_of_the_tests(root: &Path, part: Part) -> std::io::Result<Vec<String>> {
         }
     }
     files.sort();
+    let mut names = vec![];
     for (f, krate) in files {
         // Cargo's own rule: `name.rs`, or a folder with a `main.rs`.
         let file = if f.is_dir() {
@@ -293,10 +294,104 @@ fn part_of_the_tests(root: &Path, part: Part) -> std::io::Result<Vec<String>> {
         let known = file.extension().is_some_and(|e| e == "rs") && file.is_file();
         if known && Part::of_test_file(krate, &file) == part {
             let name = f.file_stem().unwrap_or_default().to_string_lossy();
-            args.extend(["--test".into(), name.into_owned()]);
+            names.push(name.into_owned());
         }
     }
+    let start = if part == Part::Host { UNIT_OF_HOST } else { 0 };
+    for name in share.of(names, start) {
+        args.extend(["--test".into(), name]);
+    }
     Ok(args)
+}
+
+/// One of the equal shares of a part's test files: a machine that has only
+/// some of them to test has only those to build, too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Share {
+    nth: usize,
+    all: usize,
+}
+
+/// How long the tests of a file take together, in seconds, on GitHub's Windows
+/// machines, where it is much more than for most. A share gets the file that
+/// takes longest of those that are left whenever it has least to do. A name
+/// that is missing or wrong here makes the shares less equal, and no more.
+const TAKES: [(&str, u32); 29] = [
+    ("redteam_batch", 527),
+    ("records", 506),
+    ("private", 446),
+    ("redteam_queue", 346),
+    ("unseen", 334),
+    ("push", 294),
+    ("landing", 183),
+    ("rules_add_to_main", 177),
+    ("github", 171),
+    ("queue_batch", 145),
+    ("server", 144),
+    ("runs", 125),
+    ("queue", 119),
+    ("rt_env", 94),
+    ("agents", 87),
+    ("rt_held2", 69),
+    ("language", 67),
+    ("stays_closed", 63),
+    ("busy", 58),
+    ("started", 58),
+    ("whole", 57),
+    ("debug", 50),
+    ("joining", 50),
+    ("rules_opened", 50),
+    ("large_files", 46),
+    ("people", 45),
+    ("redteam_rules_index", 42),
+    ("db", 40),
+    ("jobs", 39),
+];
+/// The same for a file that isn't there, and for the host's unit tests, which
+/// its first share has beside its files.
+const TAKES_ELSE: u32 = 12;
+const UNIT_OF_HOST: u32 = 298;
+
+impl Share {
+    const WHOLE: Share = Share { nth: 1, all: 1 };
+
+    /// A part and a share of it, as `check` takes them: `core`, or `core:2/3`.
+    fn read(name: &str) -> Option<(Part, Share)> {
+        let (part, share) = match name.split_once(':') {
+            Some((part, share)) => {
+                let (nth, all) = share.split_once('/')?;
+                let (nth, all) = (nth.parse().ok()?, all.parse().ok()?);
+                (part, Share { nth, all })
+            }
+            None => (name, Share::WHOLE),
+        };
+        let (_, part) = Part::ALL.iter().find(|(n, _)| *n == part)?;
+        (1..=share.all)
+            .contains(&share.nth)
+            .then_some((*part, share))
+    }
+
+    /// Its own of these names. Two files of one name, in two packages, are
+    /// always in one share: cargo builds both when it is asked for either.
+    /// `first`: what the first share has to do besides.
+    fn of(self, names: Vec<String>, first: u32) -> Vec<String> {
+        let takes = |name: &str| {
+            let known = TAKES.iter().find(|(n, _)| *n == name);
+            known.map_or(TAKES_ELSE, |(_, secs)| *secs)
+        };
+        let mut each: Vec<&String> = names.iter().collect();
+        each.sort_by_key(|n| (std::cmp::Reverse(takes(n)), n.as_str()));
+        each.dedup();
+        let mut shares = vec![(0, vec![]); self.all];
+        shares[0].0 = first;
+        for name in each {
+            let least = shares.iter_mut().min_by_key(|(secs, _)| *secs).unwrap();
+            least.0 += takes(name);
+            least.1.push(name.clone());
+        }
+        let mine = &shares[self.nth - 1].1;
+        names.iter().filter(|n| mine.contains(n)).cloned().collect()
+    }
 }
 
 /// The parts of the tests, one for each of CI's jobs.
@@ -444,9 +539,13 @@ struct Test<'a> {
 }
 
 impl Test<'_> {
-    fn command(&self) -> Command {
+    /// `temp`: where its temporary files go, if not where everybody's do.
+    fn command(&self, temp: Option<&Path>) -> Command {
         let mut c = command(self.bin);
         c.args(["--test-threads=1", "--exact", &self.name]);
+        for name in ["TMPDIR", "TEMP", "TMP"] {
+            c.envs(temp.map(|t| (name, t)));
+        }
         c
     }
 }
@@ -555,18 +654,20 @@ fn run_each(bins: &[TestBinary], cores: usize) -> Tests {
         }
     }
     let wide = [cores, cores * 2];
+    let mut places = places(std::env::var_os(TEMPS));
     std::thread::scope(|s| {
         for (mut lane, wide) in lanes.into_iter().zip(wide) {
             lane.sort_by_key(|t| start_order(&t.name));
             let queue = std::sync::Arc::new(Mutex::new(lane.into_iter()));
             for _ in 0..wide {
-                let (queue, ran) = (queue.clone(), &ran);
+                let (queue, ran, place) = (queue.clone(), &ran, places.next());
                 s.spawn(move || {
                     loop {
                         let next = queue.lock().unwrap().next();
                         let Some(test) = next else { break };
+                        let mut c = test.command(place.as_deref());
                         let began = Instant::now();
-                        let r = run_limited(&mut test.command(), LIMIT, LEFT);
+                        let r = run_limited(&mut c, LIMIT, LEFT);
                         let mut ran = ran.lock().unwrap();
                         match tell(&test, r, began.elapsed()) {
                             true => ran.passed += 1,
@@ -578,6 +679,22 @@ fn run_each(bins: &[TestBinary], cores: usize) -> Tests {
         }
     });
     ran.into_inner().unwrap()
+}
+
+/// Folders for temporary files, as `PATH` lists folders. Tests that run at the
+/// same time use different ones, as far as there are enough: on Windows whoever
+/// flushes a file waits for all that its file system has under way, so on one
+/// they wait for each other (platforms.yml has a file system for each).
+const TEMPS: &str = "SC_TEST_TEMPS";
+
+/// Those of [`TEMPS`] in turns, or nothing if there are none.
+fn places(all: Option<std::ffi::OsString>) -> impl Iterator<Item = std::path::PathBuf> {
+    let all: Vec<_> = all.iter().flat_map(std::env::split_paths).collect();
+    all.into_iter()
+        .filter(|p| !p.as_os_str().is_empty())
+        .collect::<Vec<_>>()
+        .into_iter()
+        .cycle()
 }
 
 /// [`tests_of`] each of them, `jobs` at a time.
@@ -873,7 +990,7 @@ const LINT: &str = "lint";
 
 fn check() -> Vec<Step> {
     let mut steps = lint();
-    steps.push(all_tests(None));
+    steps.push(all_tests(None, Share::WHOLE));
     steps
 }
 
@@ -1173,11 +1290,13 @@ fn main() -> ExitCode {
         "check" => match std::env::args().nth(2).as_deref() {
             None => check(),
             Some(LINT) => lint(),
-            Some(name) => match Part::ALL.iter().find(|(n, _)| *n == name) {
-                Some((_, part)) => vec![all_tests(Some(*part))],
+            Some(name) => match Share::read(name) {
+                Some((part, share)) => vec![all_tests(Some(part), share)],
                 None => {
                     let names = Part::ALL.map(|(n, _)| n).join(", ");
-                    eprintln!("check takes {LINT}, {names} or nothing, not {name:?}");
+                    eprintln!(
+                        "check takes {LINT}, {names} (or a share of one, like core:2/3) or nothing, not {name:?}"
+                    );
                     return ExitCode::from(2);
                 }
             },
@@ -1290,6 +1409,30 @@ mod tests {
         let r = super::run_limited(&mut leave, limit, limit).unwrap();
         assert!(!r.left, "it goes on");
         std::fs::remove_file(&enough).unwrap();
+    }
+
+    /// Each of those that run at the same time has temporary files of its own,
+    /// as far as there are places, and all of them go somewhere.
+    #[test]
+    fn tests_at_the_same_time_use_different_places() {
+        let two = std::env::join_paths(["a", "", "b"]).unwrap();
+        let some: Vec<_> = super::places(Some(two)).take(3).collect();
+        assert_eq!(some, ["a", "b", "a"].map(std::path::PathBuf::from));
+        assert_eq!(super::places(None).next(), None);
+        assert_eq!(super::places(Some("".into())).next(), None);
+        let bin = super::TestBinary {
+            target: "t.rs".into(),
+            exe: "t".into(),
+            dir: ".".into(),
+        };
+        let name = "x".into();
+        let test = super::Test { bin: &bin, name };
+        let temps = |c: super::Command| {
+            let has = |n: &str| c.get_envs().any(|(k, v)| k == n && v == Some("a".as_ref()));
+            ["TMPDIR", "TEMP", "TMP"].map(has)
+        };
+        assert_eq!(temps(test.command(Some(&some[0]))), [true; 3]);
+        assert_eq!(temps(test.command(None)), [false; 3]);
     }
 
     #[test]
@@ -1438,7 +1581,21 @@ mod tests {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let mut every = vec![];
         for (name, part) in super::Part::ALL {
-            let mut args = super::part_of_the_tests(&root, part).unwrap();
+            let whole = super::Share::WHOLE;
+            let mut args = super::part_of_the_tests(&root, part, whole).unwrap();
+            // The same, shared out: each file is in one share.
+            for all in [2, 3, 7] {
+                let mut shared: Vec<_> = (1..=all)
+                    .flat_map(|nth| {
+                        let share = super::Share { nth, all };
+                        super::part_of_the_tests(&root, part, share).unwrap()
+                    })
+                    .collect();
+                let mut whole = args.clone();
+                shared.sort();
+                whole.sort();
+                assert_eq!(shared, whole, "{name} in {all}");
+            }
             if part.has_unit_tests() {
                 let units: Vec<String> = args.drain(..2).collect();
                 assert_eq!(units, ["--lib", "--bins"], "{name}");
@@ -1465,6 +1622,30 @@ mod tests {
         all.sort();
         assert!(all.len() > 50, "{text}");
         assert_eq!(every, all);
+    }
+
+    #[test]
+    fn a_share_is_read_as_it_is_written() {
+        use super::{Part, Share};
+        let of = |nth, all| Share { nth, all };
+        assert_eq!(Share::read("core"), Some((Part::Core, of(1, 1))));
+        assert_eq!(Share::read("queue:2/3"), Some((Part::Queue, of(2, 3))));
+        for wrong in [
+            "", "all", "core:", "core:1", "core:0/2", "core:3/2", "core:1/0", "core:a/b",
+        ] {
+            assert_eq!(Share::read(wrong), None, "{wrong}");
+        }
+        // The longest first, each to the one that has least to do.
+        let names = ["records", "a", "private", "a", "b", "push"].map(String::from);
+        let share = |nth, first| of(nth, 2).of(names.to_vec(), first).join(" ");
+        assert_eq!(
+            [share(1, 0), share(2, 0)],
+            ["records a a b", "private push"]
+        );
+        assert_eq!(
+            [share(1, 900), share(2, 900)],
+            ["push", "records a private a b"]
+        );
     }
 
     /// One job on Windows tests several parts. Where cargo picks other features for the same
@@ -1545,23 +1726,26 @@ mod tests {
     #[test]
     fn the_windows_run_has_every_part_once() {
         let text = include_str!("../../.github/workflows/platforms.yml").replace("\r\n", "\n");
-        let lists: Vec<&str> = text
+        let job = text.split_once("\n  test:\n").unwrap().1;
+        let job = job.split_once("\n  app:\n").unwrap().0;
+        let (_, listed) = job.split_once("\n        parts:\n").unwrap();
+        let jobs: Vec<&str> = listed
             .lines()
-            .filter_map(|l| l.trim().strip_prefix("parts: [")?.strip_suffix(']'))
+            .map_while(|l| l.strip_prefix("          - "))
             .collect();
-        let [jobs] = lists[..] else {
-            panic!("one list of parts, not {lists:?}");
-        };
-        let mut run: Vec<&str> = jobs.split([',', ' ']).filter(|p| !p.is_empty()).collect();
-        run.sort_unstable();
-        let mut parts = super::Part::ALL.map(|(name, _)| name).to_vec();
-        parts.sort_unstable();
-        assert_eq!(run, parts);
+        let run = jobs.iter().flat_map(|j| j.split(' '));
+        let run: Vec<_> = run.map(|p| super::Share::read(p).expect(p)).collect();
+        for (name, part) in super::Part::ALL {
+            let of = run.iter().filter(|(p, _)| *p == part);
+            let mut shares: Vec<_> = of.map(|(_, s)| (s.nth, s.all)).collect();
+            shares.sort_unstable();
+            let all = shares.len();
+            let every: Vec<_> = (1..=all).map(|nth| (nth, all)).collect();
+            assert!(all > 0 && shares == every, "{name}: {shares:?}");
+        }
         // Every step after the parts isn't a test of the workspace, and runs in
         // the job whose parts start with this one: #162 came with a step that
         // would have run in all four.
-        let job = text.split_once("\n  test:\n").unwrap().1;
-        let job = job.split_once("\n  app:\n").unwrap().0;
         let after = job.split_once("- name: cargo xtask check").unwrap().1;
         let steps: Vec<&str> = after.split("\n      - ").skip(1).collect();
         assert!(steps.len() >= 4, "{steps:?}");
@@ -1570,8 +1754,8 @@ mod tests {
             let only = "&& startsWith(matrix.parts, 'unit') }}";
             assert!(asks.is_some_and(|a| a.ends_with(only)), "{step}");
         }
-        let first = jobs.split(',').filter(|j| j.trim().starts_with("unit"));
-        assert_eq!(first.count(), 1, "{jobs}");
+        let first = jobs.iter().filter(|j| j.starts_with("unit"));
+        assert_eq!(first.count(), 1, "{jobs:?}");
     }
 
     /// Found in review (RV96-40): a step that could not run ended in success.
@@ -1691,7 +1875,7 @@ mod tests {
                 bin: &bin,
                 name: name.into(),
             };
-            let ran = super::run_limited(&mut test.command(), super::LIMIT, super::LEFT);
+            let ran = super::run_limited(&mut test.command(None), super::LIMIT, super::LEFT);
             let ran = ran.map(|mut r| {
                 change(&mut r);
                 r

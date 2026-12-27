@@ -118,26 +118,31 @@ async fn t412_a_limited_token_reads_no_numbers_of_the_host() {
 /// for long enough to be let go, and there are few places for strangers.
 #[tokio::test(flavor = "multi_thread")]
 async fn t413_a_stranger_keeps_no_place_by_asking_again_and_again() {
-    let h = start(|s| s.greet = Duration::from_secs(3)).await;
+    let h = start(|s| s.greet = Duration::from_secs(1)).await;
     let mut ada = h.sign_in(&h.token("ada").1).await.unwrap();
     let still = Duration::from_millis(100);
-    let mut c = h.stranger().await;
     let until = Instant::now() + 2 * LONG;
-    while c.ask::<serde_json::Value>(&Ask::Health {}).await.is_ok() {
-        assert!(Instant::now() < until, "it may stay");
-        tokio::time::sleep(still).await;
-    }
-    let mut c = h.raw().await;
-    c.send(&hello(None)).await.unwrap();
-    c.recv().await.unwrap();
-    let until = Instant::now() + 2 * LONG;
-    let ping = Frame::new(Kind::Ping, 6, b"still there?".to_vec()).unwrap();
-    while c.send(&ping).await.is_ok() && matches!(c.recv().await, Ok(Some(_))) {
-        assert!(Instant::now() < until, "it may stay");
-        tokio::time::sleep(still).await;
-    }
+    let asks = async {
+        let mut c = h.stranger().await;
+        while c.ask::<serde_json::Value>(&Ask::Health {}).await.is_ok() {
+            assert!(Instant::now() < until, "it may stay");
+            tokio::time::sleep(still).await;
+        }
+    };
+    let pings = async {
+        let mut c = h.raw().await;
+        c.send(&hello(None)).await.unwrap();
+        c.recv().await.unwrap();
+        let ping = Frame::new(Kind::Ping, 6, b"still there?".to_vec()).unwrap();
+        while c.send(&ping).await.is_ok() && matches!(c.recv().await, Ok(Some(_))) {
+            assert!(Instant::now() < until, "it may stay");
+            tokio::time::sleep(still).await;
+        }
+    };
+    tokio::join!(asks, pings);
     // Who signed in stays.
     let _: Repositories = ada.ask(&Ask::Repositories {}).await.unwrap();
+    drop(ada);
     h.end().await;
 }
 
@@ -182,6 +187,7 @@ async fn t354_the_last_word_arrives_while_something_is_on_its_way() {
     {
         assert!(Instant::now() < until, "it may stay");
     }
+    drop(ada);
     h.end().await;
 }
 
@@ -540,6 +546,7 @@ async fn t335_too_many_requests_are_told_how_long_to_wait() {
     }
     tokio::time::sleep(Duration::from_millis(wait.unwrap() + 5)).await;
     let _: Repositories = c.ask(&Ask::Repositories {}).await.unwrap();
+    drop(c);
     h.end().await;
 }
 
@@ -706,6 +713,7 @@ async fn t342_a_client_that_never_reads_is_let_go() {
         assert!(Instant::now() < until, "it stays");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    drop(ada);
     h.end().await;
 }
 
@@ -785,34 +793,52 @@ async fn t343_lying_lengths_and_nonsense_end_the_connection_and_only_that() {
 async fn t343_messages_of_all_connections_share_one_memory() {
     let h = start(|s| {
         s.memory = 2 << 20;
-        // All of them have to be there at once.
-        s.message = Duration::from_secs(10);
+        // All of them have to be there at once: so they connect before.
+        s.message = Duration::from_secs(2);
         s.places.each_known = 100;
     })
     .await;
     let token = h.token("bob").1;
     let mut ada = h.sign_in(&h.token("ada").1).await.unwrap();
-    // Each says that 60 KB come and sends none: 40 of them want 2.4 MB.
     let mut waiting = Vec::new();
     for _ in 0..40 {
         let mut c = h.raw().await;
         c.send(&hello(Some(&token))).await.unwrap();
         c.recv().await.unwrap().unwrap();
-        let whole = Frame::new(Kind::Ask, 1, vec![b' '; 60_000])
-            .unwrap()
-            .encode();
-        c.send_raw_for_tests(&whole[..HEADER_LEN]).await;
         waiting.push(c);
     }
+    // Each says that 60 KB come and sends none: 40 of them want 2.4 MB, and
+    // 30 leave some for ada's questions.
+    let whole = Frame::new(Kind::Ask, 1, vec![b' '; 60_000])
+        .unwrap()
+        .encode();
+    for c in &mut waiting[..30] {
+        c.send_raw_for_tests(&whole[..HEADER_LEN]).await;
+    }
     let free = |n: serde_json::Value| n["message_memory_free"].as_u64().unwrap();
-    let n = free(ada.ask(&Ask::Numbers {}).await.unwrap());
-    assert!(n < 1 << 20, "{n} left: what they announced is not counted");
+    // The host reads them a moment later, and lets them go soon.
+    let until = Instant::now() + LONG;
+    loop {
+        let n = free(ada.ask(&Ask::Numbers {}).await.unwrap());
+        if n < 1 << 20 {
+            break;
+        }
+        assert!(
+            Instant::now() < until,
+            "{n} left: what they announced is not counted"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    for c in &mut waiting[30..] {
+        c.send_raw_for_tests(&whole[..HEADER_LEN]).await;
+    }
     for c in &mut waiting {
         gone(c).await;
     }
     // All of it came back.
     let n = free(ada.ask(&Ask::Numbers {}).await.unwrap());
     assert!(n > (2 << 20) - 1000, "{n}");
+    drop(ada);
     h.end().await;
 }
 

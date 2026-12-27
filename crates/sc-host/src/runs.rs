@@ -42,11 +42,8 @@ const USUAL: u32 = 240;
 const TASK: usize = 64 << 10;
 /// What a runner says of a run may be as long as this.
 const WORDS: usize = 64 << 10;
-/// A question that has no answer yet is answered with that, after so long: no
-/// connection is silent for longer.
-const PATIENCE: Duration = Duration::from_secs(20);
-/// A runner asks again within [`PATIENCE`]. One that did not for so long is
-/// gone, and another start of it takes its place.
+/// A runner asks again within [`Waits::answer`]. One that did not for so long
+/// is gone, and another start of it takes its place.
 const ALONE: Duration = Duration::from_secs(40);
 
 /// How long the transcript of a run that is over is kept, and of how many of
@@ -60,6 +57,9 @@ const PIECES: i64 = 5000;
 /// After which time without a word something is given up.
 #[derive(Debug, Clone)]
 pub struct Waits {
+    /// A question that has no answer yet is answered with that: no connection
+    /// is silent for longer.
+    pub answer: Duration,
     /// Nobody took the run.
     pub untaken: Duration,
     /// The runner said nothing.
@@ -73,6 +73,7 @@ pub struct Waits {
 impl Default for Waits {
     fn default() -> Waits {
         Waits {
+            answer: Duration::from_secs(20),
             untaken: Duration::from_secs(3600),
             runner: Duration::from_secs(120),
             harness: Duration::from_secs(30 * 60),
@@ -1294,7 +1295,7 @@ impl Conn {
     }
 
     async fn run_ask(&self, s: u32, run: i64, n: u64, text: &str) -> Asked<Option<String>> {
-        let end = tokio::time::Instant::now() + PATIENCE;
+        let end = tokio::time::Instant::now() + self.h.set.runs.answer;
         let mut seen = self.h.runs.changed.subscribe();
         let w = self.whole(s).await?;
         loop {
@@ -1327,7 +1328,7 @@ impl Conn {
         done: u64,
         text: &str,
     ) -> Asked<Option<(u64, String)>> {
-        let end = tokio::time::Instant::now() + PATIENCE;
+        let end = tokio::time::Instant::now() + self.h.set.runs.answer;
         let mut seen = self.h.runs.changed.subscribe();
         if text.len() > SAID || text.contains(['\n', '\r']) {
             return Self::refuse(s, "an answer is one line of 400 KB at most");
@@ -1367,7 +1368,7 @@ impl Conn {
         if have.len() > 100 {
             return Self::refuse(s, "no runner has so many runs");
         }
-        let end = tokio::time::Instant::now() + PATIENCE;
+        let end = tokio::time::Instant::now() + self.h.set.runs.answer;
         let mut seen = self.h.runs.changed.subscribe();
         loop {
             seen.mark_unchanged();

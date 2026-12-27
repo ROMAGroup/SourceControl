@@ -119,9 +119,10 @@ impl Line {
     }
 }
 
-/// How often the queue is looked at again while nothing happens.
+/// How often the queue is looked at again while nothing happens. On a host this
+/// is the first pause after something did, and each one after it is longer.
 const POLL: Duration = Duration::from_secs(1);
-/// The same when it is on a host.
+/// The longest of those.
 const FAR_POLL: Duration = Duration::from_secs(4);
 /// Finished entries shown to people; `--json` has more.
 const SHOWN_DONE: usize = 8;
@@ -499,6 +500,7 @@ fn work(mut lander: Lander, once: bool, json: bool, poll: Duration) -> Res {
     });
     let is_stopped = || stopped.load(std::sync::atomic::Ordering::SeqCst);
     let (mut told, mut away) = (None, None);
+    let mut rest = POLL;
     loop {
         let step = match lander.step() {
             Err(_) if is_stopped() => break,
@@ -510,7 +512,8 @@ fn work(mut lander: Lander, once: bool, json: bool, poll: Duration) -> Res {
                     eprintln!("{why}; what waits stays in line, and this goes on by itself");
                 }
                 away = Some(why);
-                pause(FAR_POLL, &is_stopped);
+                pause(rest, &is_stopped);
+                rest = (rest * 2).min(FAR_POLL);
                 continue;
             }
             r => r?,
@@ -532,7 +535,10 @@ fn work(mut lander: Lander, once: bool, json: bool, poll: Duration) -> Res {
             if once {
                 return Ok(ExitCode::SUCCESS);
             }
-            pause(poll, &is_stopped);
+            pause(rest.min(poll), &is_stopped);
+            rest = (rest * 2).min(FAR_POLL);
+        } else {
+            rest = POLL;
         }
     }
     if !json {

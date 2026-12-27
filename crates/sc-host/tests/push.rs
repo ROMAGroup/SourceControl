@@ -3118,37 +3118,6 @@ fn t349_a_parcel_cut_off_while_it_was_made_is_made_again() {
     assert_eq!(halves(), 0);
 }
 
-/// Passes bytes on to a host, both ways, and breaks each connection after
-/// `each` of them. Counts what went through.
-fn breaks_every(port: u16, each: u64, through: Arc<AtomicU64>) -> u16 {
-    let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    let at = l.local_addr().unwrap().port();
-    std::thread::spawn(move || {
-        for c in l.incoming() {
-            let c = c.unwrap();
-            let h = TcpStream::connect(("127.0.0.1", port)).unwrap();
-            let left = Arc::new(AtomicU64::new(each));
-            for (from, to) in [(&c, &h), (&h, &c)] {
-                let (mut from, mut to) = (from.try_clone().unwrap(), to.try_clone().unwrap());
-                let (left, through) = (left.clone(), through.clone());
-                std::thread::spawn(move || {
-                    let mut b = [0u8; 4096];
-                    while let Ok(n @ 1..) = from.read(&mut b) {
-                        through.fetch_add(n as u64, SeqCst);
-                        let on = left.try_update(SeqCst, SeqCst, |l| l.checked_sub(n as u64));
-                        if on.is_err() || to.write_all(&b[..n]).is_err() {
-                            break;
-                        }
-                    }
-                    let _ = from.shutdown(std::net::Shutdown::Both);
-                    let _ = to.shutdown(std::net::Shutdown::Both);
-                });
-            }
-        }
-    });
-    at
-}
-
 /// A line that never holds long enough for the whole file, as on a train or
 /// from another country: more breaks than tries, and one file.
 #[test]
@@ -3162,18 +3131,15 @@ fn t349_a_large_file_gets_through_a_line_that_keeps_breaking() {
     let size = noise.len() as u64;
     put(&a, "big", &noise);
     commit(&a, &by("bob"), "twenty megabytes");
-    let through = Arc::new(AtomicU64::new(0));
-    let port = breaks_every(w.h.at.port, 3_000_000, through.clone());
+    let (port, line) = breaks_every(w.h.at.port, 3_000_000);
     let url = format!("sc://localhost:{port}/game");
     let shaky = || {
         let r = Remote::new(&url, w.h.at.ca.clone(), &bob).unwrap();
-        // As long as the first one is in earnest: a slow host still takes in the
-        // end of the last try, and who comes before that sends it again.
-        r.with_pauses(vec![Duration::from_secs(1); 3])
+        r.with_pauses(vec![Duration::from_millis(20); 3])
     };
     let r = shaky().push(&a, "main").unwrap();
     assert!(matches!(r.outcome, "created" | "up-to-date"));
-    let sent = through.swap(0, SeqCst);
+    let sent = line.through.swap(0, SeqCst);
     assert!(sent < size * 3 / 2, "{sent} bytes for a file of {size}");
     assert!(w.hosted().fsck().unwrap().is_empty());
     w.clean();
@@ -3181,7 +3147,7 @@ fn t349_a_large_file_gets_through_a_line_that_keeps_breaking() {
     let (b, _) = shaky()
         .clone_to(&url, &w.work.join("b"), &by("bob"), None)
         .unwrap();
-    let came = through.load(SeqCst);
+    let came = line.through.load(SeqCst);
     assert!(came < size * 3 / 2, "{came} bytes for a file of {size}");
     assert!(std::fs::read(b.root().join("big")).unwrap() == noise);
     assert!(b.fsck().unwrap().is_empty());
@@ -3198,8 +3164,7 @@ fn t349_a_line_that_brings_nothing_forward_is_given_up() {
     put(&a, "big", vec![7u8; 3_000_000]);
     commit(&a, &by("bob"), "three megabytes");
     w.remote(&bob, "game").push(&a, "main").unwrap();
-    let through = Arc::new(AtomicU64::new(0));
-    let port = breaks_every(w.h.at.port, 700_000, through.clone());
+    let (port, line) = breaks_every(w.h.at.port, 700_000);
     let url = format!("sc://localhost:{port}/game");
     let (ca, to) = (w.h.at.ca.clone(), w.work.join("b"));
     let (tell, told) = std::sync::mpsc::channel();
@@ -3212,7 +3177,7 @@ fn t349_a_line_that_brings_nothing_forward_is_given_up() {
     });
     let end = told.recv_timeout(LONG).expect("it goes on for ever");
     assert_eq!(end, Some(3), "later it may work");
-    assert!(through.load(SeqCst) < 10_000_000);
+    assert!(line.through.load(SeqCst) < 10_000_000);
     w.end();
 }
 

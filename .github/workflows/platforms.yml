@@ -36,23 +36,55 @@ jobs:
       matrix:
         os: [windows-latest] # macos-latest paused, see the note at the top
         # The parts that ci.yml runs on Linux (xtask), which together are every
-        # test. In one job, one test program after the other, they took 55 to
-        # 97 minutes (2026-12-25). Four jobs, because the organization has about
-        # 20 machines for everything. The one with `unit` also does what isn't a
-        # test of the workspace. `host` and `runs` go together: cargo builds `sc`
-        # for them as it does for no other part.
-        parts: [host runs, core outside-found, found queue, unit outside]
+        # test, some of them in shares. In one job, one test program after the
+        # other, they took 55 to 97 minutes (2026-12-25). A machine that has
+        # less to test has less to build, too. The one with `unit` also does what
+        # isn't a test of the workspace.
+        parts:
+          - unit
+          - core
+          - outside found
+          - outside-found:1/2
+          - outside-found:2/2
+          - queue:1/3
+          - queue:2/3
+          - queue:3/3
+          - host:1/4
+          - host:2/4
+          - host:3/4
+          - host:4/4 runs
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     env:
       CARGO_PROFILE_DEV_DEBUG: 0 # as in ci.yml: faster to build, a panic still says where
+      DISKS: EFGHIJKLMNOP
     steps:
+      # Whoever flushes a file waits for all that its file system has under way,
+      # so tests at the same time wait for each other: 12 programs that flush
+      # took 4 times as long on one as on 12 (NTFS all, as a person's). Each
+      # test that runs beside others gets one: xtask runs 12 where there are 4
+      # processors. V: is without permissions, as most USB sticks are (threat
+      # T456). They are made while the steps below go on.
+      - name: Start on disks for the tests
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $disk = { param($file, $size, $format, $letter)
+            "create vdisk file=`"$file`" maximum=$size type=expandable", "select vdisk file=`"$file`"", 'attach vdisk',
+            'create partition primary', "format fs=$format quick label=TESTS$letter", "assign letter=$letter" }
+          & {
+            & $disk "$env:RUNNER_TEMP\fat.vhd" 64 fat32 V
+            foreach ($d in $env:DISKS.ToCharArray()) { & $disk "$env:RUNNER_TEMP\tests-$d.vhdx" 20000 ntfs $d }
+          } | Set-Content "$env:RUNNER_TEMP\disks.txt"
+          $make = "diskpart /s $env:RUNNER_TEMP\disks.txt > $env:RUNNER_TEMP\disks.said & move $env:RUNNER_TEMP\disks.said $env:RUNNER_TEMP\disks.done"
+          Start-Process cmd -ArgumentList '/c', $make -WindowStyle Hidden
       - uses: actions/checkout@v7
       - run: rustup toolchain install --no-self-update # the version in rust-toolchain.toml
       - uses: Swatinem/rust-cache@v2
         with:
           # Its own key leaves out the profiles, so a changed one was never saved.
-          key: ${{ hashFiles('Cargo.toml') }}-${{ matrix.parts }}
+          # One for all that build the same packages (xtask, `Part::packages`).
+          key: "${{ hashFiles('Cargo.toml') }}-${{ startsWith(matrix.parts, 'host') && 'host' || (startsWith(matrix.parts, 'queue') || startsWith(matrix.parts, 'outside')) && 'all' || matrix.parts }}"
           workspaces: |
             .
             ui
@@ -79,17 +111,25 @@ jobs:
           netsh interface ipv6 set prefixpolicy ::ffff:0:0/96 60 4
           $a = [Net.Dns]::GetHostAddresses('localhost') | ForEach-Object ToString
           if ($a[0] -ne '127.0.0.1') { throw "localhost is $a" }
-      # A disk without permissions, as most USB sticks are (threat T456).
-      - name: A FAT disk
+      - name: The disks that were started on
         if: matrix.os == 'windows-latest'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $file = "$env:RUNNER_TEMP\fat.vhd"
-          "create vdisk file=`"$file`" maximum=64 type=expandable","select vdisk file=`"$file`"","attach vdisk","create partition primary","format fs=fat32 quick label=STICK","assign letter=V" | Set-Content "$env:RUNNER_TEMP\fat.txt"
-          diskpart /s "$env:RUNNER_TEMP\fat.txt"
+          while (-not (Test-Path "$env:RUNNER_TEMP\disks.done")) {
+            if (((Get-Date) - (Get-Item "$env:RUNNER_TEMP\disks.txt").LastWriteTime).TotalMinutes -gt 5) { throw 'no disks after 5 minutes' }
+            Start-Sleep -Milliseconds 200
+          }
+          Get-Content "$env:RUNNER_TEMP\disks.done" | Select-Object -Last 5
+          $own = foreach ($d in $env:DISKS.ToCharArray()) {
+            if ((Get-Volume $d).FileSystem -ne 'NTFS') { throw "no disk $d" }
+            New-Item -ItemType Directory "${d}:\own" | Out-Null
+            icacls "${d}:\own" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "${env:USERNAME}:(OI)(CI)F" | Out-Null
+            if ($LASTEXITCODE) { exit 1 }
+            "${d}:\own"
+          }
           if ((Get-Volume V).FileSystem -ne 'FAT32') { throw 'no FAT disk' }
-          "SC_TEST_FAT=V:\" >> $env:GITHUB_ENV
+          "SC_TEST_TEMPS=$($own -join ';')", "SC_TEST_FAT=V:\" >> $env:GITHUB_ENV
       # Every test, red-team suites included; format and lint are the same
       # on every OS and already run on Linux before merge.
       # One failing test file doesn't hide the others.
@@ -276,7 +316,7 @@ jobs:
           cp "$sc" "$out/"
           "$out/sc$exe" init
           echo hi > a.txt
-          for s in code changes branches agents environment imports; do
+          for s in code changes branches agents environment imports landing; do
             timeout 60 $run "$out/sourcecontrol$exe" --screen "$s" --dump-state > "$s.txt" || { cat "$s.txt"; exit 1; }
             cat "$s.txt"
             grep -q "\"screen\":\"$s\"" "$s.txt"
@@ -333,6 +373,10 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0 # the version counts commits
+      - name: Start on the container that the Linux installer is built in
+        # box.sh waits for it, or says what is wrong with it.
+        if: runner.os == 'Linux'
+        run: nohup docker build -q --network host -t sc-installer packaging/linux >/dev/null 2>&1 &
       - name: Flutter SDK
         working-directory: ${{ runner.temp }}
         run: |
@@ -362,10 +406,19 @@ jobs:
       - name: Install, update, break and remove it (Linux)
         if: runner.os == 'Linux'
         run: |
-          failed=0
+          export SC_TEST_NETWORK=bridge
+          each=()
           for image in ubuntu:22.04 debian:13 fedora:43 bare:debian:13; do
-            echo "::group::$image"
-            bash packaging/test/linux-clean.sh "$image" target/installer/*.run target/installer/files || failed=1
+            bash packaging/test/linux-clean.sh "$image" target/installer/*.run target/installer/files > "said-${image//:/-}" 2>&1 &
+            each+=("$image $!")
+          done
+          failed=0
+          for one in "${each[@]}"; do
+            image=${one% *}
+            how=ok
+            wait "${one#* }" || how=FAILED failed=1
+            echo "::group::$image $how"
+            cat "said-${image//:/-}"
             echo "::endgroup::"
           done
           exit $failed

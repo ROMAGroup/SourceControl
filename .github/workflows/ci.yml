@@ -172,6 +172,26 @@ jobs:
             --working-directory="$PWD/crates/sc-host" --setenv=SC_TEST_BOX=must \
             /bin/sh "$PWD/scripts/in-service.sh" "$tests" an_agent_works t467_one_run |
             tee /dev/stderr | grep '^test result: ok. 2 passed'
+          # A runner beside its host needs two users, so it is for root, and
+          # its runs another disk than the host's.
+          (cd crates/sc-host && sudo env HOME=/root TMPDIR=/tmp PATH="$PATH" SC_TEST_BUILT=1 SC_TEST_BOX=must \
+            "$tests" t468_a_runner_beside --nocapture 2>&1) | tee /dev/stderr > beside.txt
+          grep '^test result: ok. 1 passed' beside.txt
+          ! grep 'NOT RUN' beside.txt
+      # The profile for the service alone, as docs/runs.md has it, with Ubuntu's
+      # own back on: without it the service can make no sandbox in a sandbox.
+      - name: the service's own AppArmor profile
+        run: |
+          mapfile -t with < <(sed -n '/^\[Service\]/,/^\[Install\]/p' crates/sc/deploy/sc-runner@.service |
+            grep '^[A-Z]' | grep -vE '^(ExecStart|Restart|RestartSec)=' | sed 's/^/--property=/')
+          check() { sudo systemd-run --quiet --wait --pipe "${with[@]}" /usr/local/bin/sc agent runner check; }
+          sudo apparmor_parser -R /etc/apparmor.d/sc-bwrap
+          sudo rm /etc/apparmor.d/sc-bwrap /etc/apparmor.d/disable/bwrap-userns-restrict
+          sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
+          if check; then echo "it works without the profile, so this proves nothing"; exit 1; fi
+          sudo install -m 644 crates/sc/deploy/sc-runner.apparmor /etc/apparmor.d/sc-runner
+          sudo apparmor_parser -r /etc/apparmor.d/sc-runner
+          check
   outside:
     # Another part of `cargo xtask check`: the tests against a stand-in
     # internet and GitHub, side by side with it so that all keep to the
@@ -262,13 +282,20 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-audit,cargo-deny
-      - run: cargo xtask audit
       # `check` already ran the red-team suites with every other test; `fuzz`
       # adds the part it lacks, so the suites don't run twice. It is here
       # because `check` has no room for a release build when the cache is
-      # empty (handbook: speed.md).
-      - run: cargo xtask fuzz
-        if: ${{ !cancelled() }}
+      # empty, and beside the audit because the two together were one second
+      # from the five minutes then (handbook: speed.md; #109).
+      - name: cargo xtask audit, and cargo xtask fuzz beside it
+        run: |
+          cargo build -q --locked -p xtask
+          cargo xtask fuzz > fuzz.txt 2>&1 & fuzz=$!
+          bad=0
+          cargo xtask audit || bad=1
+          wait "$fuzz" || bad=1
+          cat fuzz.txt
+          exit "$bad"
   ui:
     # The UI engine (docs/ui/engine.md) is its own workspace in ui/, so
     # `cargo xtask check` does not build winit and wgpu.

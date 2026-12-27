@@ -12,8 +12,10 @@ use sc_host::dir::{DataDir, Use};
 use sc_host::jobs::Limits;
 use sc_host::server::{Server, Settings, StartError};
 use sc_host::uploads;
-use std::net::{TcpListener, UdpSocket};
+use std::io::{Read, Write};
+use std::net::{Shutdown, TcpListener, UdpSocket};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::TcpStream;
@@ -200,4 +202,73 @@ impl Host {
         let log = self.log.lock().unwrap().clone();
         (self.tmp, log)
     }
+}
+
+/// What went over a line of [`breaks_every`], in bytes, and how often it broke.
+#[derive(Default)]
+pub struct Line {
+    pub through: AtomicU64,
+    pub broke: AtomicUsize,
+}
+
+/// Passes bytes on to the host at `port`, both ways, and breaks each connection
+/// after `each` of them. Returns where. A host still takes in the end of a push
+/// after its line broke, and whoever comes before that sends it again: here the
+/// next one waits until the host is done with it, however slow that is.
+pub fn breaks_every(port: u16, each: u64) -> (u16, Arc<Line>) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let here = l.local_addr().unwrap().port();
+    let line = Arc::new(Line::default());
+    let its = line.clone();
+    std::thread::spawn(move || {
+        let mut before: Vec<(Arc<AtomicBool>, std::thread::JoinHandle<()>)> = Vec::new();
+        for c in l.incoming() {
+            let c = c.unwrap();
+            for (_, host_ends) in before.extract_if(.., |b| b.0.load(SeqCst)) {
+                host_ends.join().unwrap();
+            }
+            let Ok(h) = std::net::TcpStream::connect(("127.0.0.1", port)) else {
+                return;
+            };
+            // As `sc` and the host do: a small message goes at once.
+            c.set_nodelay(true).unwrap();
+            h.set_nodelay(true).unwrap();
+            let left = Arc::new(AtomicU64::new(each));
+            let broke = Arc::new(AtomicBool::new(false));
+            let pass = |from: &std::net::TcpStream, to: &std::net::TcpStream, up: bool| {
+                let (mut from, mut to) = (from.try_clone().unwrap(), to.try_clone().unwrap());
+                let (left, broke, line) = (left.clone(), broke.clone(), its.clone());
+                std::thread::spawn(move || {
+                    let (mut b, mut mine) = ([0u8; 4096], false);
+                    while let Ok(n @ 1..) = from.read(&mut b) {
+                        let n = n as u64;
+                        line.through.fetch_add(n, SeqCst);
+                        let on = left.try_update(SeqCst, SeqCst, |l| l.checked_sub(n));
+                        if on.is_err() {
+                            mine = !broke.swap(true, SeqCst);
+                            line.broke.fetch_add(mine.into(), SeqCst);
+                            break;
+                        }
+                        if to.write_all(&b[..n as usize]).is_err() {
+                            break;
+                        }
+                    }
+                    if up && mine {
+                        // Nothing more comes; the host reads what did.
+                        let _ = from.shutdown(Shutdown::Both);
+                        let _ = to.shutdown(Shutdown::Write);
+                        return;
+                    }
+                    if !up && !mine && broke.load(SeqCst) {
+                        let _ = std::io::copy(&mut from, &mut std::io::sink());
+                    }
+                    let _ = from.shutdown(Shutdown::Both);
+                    let _ = to.shutdown(Shutdown::Both);
+                })
+            };
+            pass(&c, &h, true);
+            before.push((broke.clone(), pass(&h, &c, false)));
+        }
+    });
+    (here, line)
 }

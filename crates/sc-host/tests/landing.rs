@@ -468,9 +468,9 @@ fn turned_away(c: &Computer) -> String {
 fn t365_a_lander_outlasts_its_host() {
     let (mut w, ada, bob) = two();
     let ci = ci(&w);
-    let mut going = lander(&ci, "run.log", &[]);
     branch(&bob, "one", "main");
     bob.sc(&["queue", "add", "one"]);
+    let mut going = lander(&ci, "run.log", &[]);
     until(&bob, "the first landed", is_empty);
     w.stop();
     let end = std::time::Instant::now() + std::time::Duration::from_secs(60);

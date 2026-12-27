@@ -528,6 +528,7 @@ async fn t398_who_is_switched_off_is_out_at_once_whatever_they_do() {
     assert_eq!(said.lock().unwrap().len(), 4);
     let _: Repositories = stays.ask(&Ask::Repositories {}).await.unwrap();
     assert!(started.elapsed() < LONG, "none of it was the idle limit");
+    drop(stays);
     h.end().await;
 }
 
