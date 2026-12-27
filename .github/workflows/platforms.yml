@@ -42,17 +42,16 @@ jobs:
         # isn't a test of the workspace.
         parts:
           - unit
-          - core
-          - outside found
-          - outside-found:1/2
-          - outside-found:2/2
-          - queue:1/3
-          - queue:2/3
-          - queue:3/3
-          - host:1/4
-          - host:2/4
-          - host:3/4
-          - host:4/4 runs
+          - core:1/2
+          - core:2/2
+          - found:1/2
+          - outside-found found:2/2
+          - outside
+          - queue:1/2
+          - queue:2/2
+          - host:1/3
+          - host:2/3
+          - host:3/3 runs
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     env:
@@ -84,7 +83,7 @@ jobs:
         with:
           # Its own key leaves out the profiles, so a changed one was never saved.
           # One for all that build the same packages (xtask, `Part::packages`).
-          key: "${{ hashFiles('Cargo.toml') }}-${{ startsWith(matrix.parts, 'host') && 'host' || (startsWith(matrix.parts, 'queue') || startsWith(matrix.parts, 'outside')) && 'all' || matrix.parts }}"
+          key: "${{ hashFiles('Cargo.toml') }}-${{ startsWith(matrix.parts, 'host') && 'host' || (startsWith(matrix.parts, 'queue') || startsWith(matrix.parts, 'outside')) && 'all' || matrix.parts == 'unit' && 'unit' || 'sc' }}"
           workspaces: |
             .
             ui

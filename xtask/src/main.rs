@@ -298,7 +298,7 @@ fn part_of_the_tests(root: &Path, part: Part, share: Share) -> std::io::Result<V
         }
     }
     let start = if part == Part::Host { UNIT_OF_HOST } else { 0 };
-    for name in share.of(names, start) {
+    for name in share.of(names, start, &TAKES) {
         args.extend(["--test".into(), name]);
     }
     Ok(args)
@@ -316,41 +316,45 @@ struct Share {
 /// machines, where it is much more than for most. A share gets the file that
 /// takes longest of those that are left whenever it has least to do. A name
 /// that is missing or wrong here makes the shares less equal, and no more.
-const TAKES: [(&str, u32); 29] = [
-    ("redteam_batch", 527),
-    ("records", 506),
-    ("private", 446),
-    ("redteam_queue", 346),
-    ("unseen", 334),
-    ("push", 294),
-    ("landing", 183),
-    ("rules_add_to_main", 177),
-    ("github", 171),
-    ("queue_batch", 145),
-    ("server", 144),
-    ("runs", 125),
-    ("queue", 119),
-    ("rt_env", 94),
-    ("agents", 87),
-    ("rt_held2", 69),
-    ("language", 67),
-    ("stays_closed", 63),
-    ("busy", 58),
-    ("started", 58),
-    ("whole", 57),
-    ("debug", 50),
-    ("joining", 50),
-    ("rules_opened", 50),
-    ("large_files", 46),
-    ("people", 45),
-    ("redteam_rules_index", 42),
-    ("db", 40),
-    ("jobs", 39),
+const TAKES: [(&str, u32); 33] = [
+    ("redteam_batch", 274),
+    ("private", 231),
+    ("redteam_queue", 225),
+    ("records", 211),
+    ("github", 174),
+    ("unseen", 149),
+    ("rules_add_to_main", 142),
+    ("landing", 87),
+    ("redteam_t127", 73),
+    ("stays_closed", 71),
+    ("queue_batch", 68),
+    ("language", 68),
+    ("busy", 63),
+    ("push", 62),
+    ("rt_held2", 59),
+    ("queue", 57),
+    ("server", 57),
+    ("debug", 52),
+    ("agents", 51),
+    ("rt_env", 42),
+    ("large_files", 41),
+    ("started", 40),
+    ("joining", 40),
+    ("runs", 40),
+    ("rv_queue_rules", 33),
+    ("import_private", 31),
+    ("redteam_rules_index", 29),
+    ("integrity", 29),
+    ("review4_pr43", 28),
+    ("redteam_who", 25),
+    ("redteam_receive_names", 24),
+    ("rules_opened", 23),
+    ("answered", 23),
 ];
 /// The same for a file that isn't there, and for the host's unit tests, which
 /// its first share has beside its files.
-const TAKES_ELSE: u32 = 12;
-const UNIT_OF_HOST: u32 = 298;
+const TAKES_ELSE: u32 = 8;
+const UNIT_OF_HOST: u32 = 72;
 
 impl Share {
     const WHOLE: Share = Share { nth: 1, all: 1 };
@@ -373,10 +377,10 @@ impl Share {
 
     /// Its own of these names. Two files of one name, in two packages, are
     /// always in one share: cargo builds both when it is asked for either.
-    /// `first`: what the first share has to do besides.
-    fn of(self, names: Vec<String>, first: u32) -> Vec<String> {
+    /// `first`: what the first share has to do besides. `takes`: [`TAKES`].
+    fn of(self, names: Vec<String>, first: u32, takes: &[(&str, u32)]) -> Vec<String> {
         let takes = |name: &str| {
-            let known = TAKES.iter().find(|(n, _)| *n == name);
+            let known = takes.iter().find(|(n, _)| *n == name);
             known.map_or(TAKES_ELSE, |(_, secs)| *secs)
         };
         let mut each: Vec<&String> = names.iter().collect();
@@ -1637,7 +1641,8 @@ mod tests {
         }
         // The longest first, each to the one that has least to do.
         let names = ["records", "a", "private", "a", "b", "push"].map(String::from);
-        let share = |nth, first| of(nth, 2).of(names.to_vec(), first).join(" ");
+        let takes = [("records", 500), ("private", 400), ("push", 300)];
+        let share = |nth, first| of(nth, 2).of(names.to_vec(), first, &takes).join(" ");
         assert_eq!(
             [share(1, 0), share(2, 0)],
             ["records a a b", "private push"]
