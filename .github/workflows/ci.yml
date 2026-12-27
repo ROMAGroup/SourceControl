@@ -175,7 +175,7 @@ jobs:
           # A runner beside its host needs two users, so it is for root, and
           # its runs another disk than the host's.
           (cd crates/sc-host && sudo env HOME=/root TMPDIR=/tmp PATH="$PATH" SC_TEST_BUILT=1 SC_TEST_BOX=must \
-            "$tests" t468_a_runner_beside --nocapture 2>&1) | tee /dev/stderr > beside.txt
+            "$tests" --exact t468_a_runner_beside_the_host_it_works_for --nocapture 2>&1) | tee /dev/stderr > beside.txt
           grep '^test result: ok. 1 passed' beside.txt
           ! grep 'NOT RUN' beside.txt
       # The profile for the service alone, as docs/runs.md has it, with Ubuntu's
