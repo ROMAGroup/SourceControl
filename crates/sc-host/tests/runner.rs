@@ -448,7 +448,7 @@ fn t467_a_hostile_run_gets_nothing_of_its_runner() {
     let s = Studio::new(LIMITS);
     let other = s.open(&[]);
     assert!(
-        s.sh(other, "echo secret-of-the-other > mine.txt; echo ok")
+        s.sh(other, "echo secret-of-the-other > mine-76540.txt; echo ok")
             .contains("ok")
     );
     let run = s.open(&[]);
@@ -488,8 +488,12 @@ fn t467_a_hostile_run_gets_nothing_of_its_runner() {
         ),
         (
             "others",
+            // All there is, in many places at once: a disk can be large.
             format!(
-                "find / -name mine.txt 2>/dev/null; grep -rs secret-of-the {}",
+                "find / -maxdepth 3 -name 'mine-76540[.]txt' 2>/dev/null; \
+                 find / -mindepth 3 -maxdepth 3 -print0 2>/dev/null | \
+                 xargs -0 -n 200 -P 16 sh -c 'find \"$@\" -name \"mine-76540[.]txt\" 2>/dev/null' sh; \
+                 grep -rs secret-of-the {}; echo all-of-it",
                 s.w.root.display()
             ),
         ),
@@ -504,11 +508,14 @@ fn t467_a_hostile_run_gets_nothing_of_its_runner() {
         ("its settings", "env".into()),
         ("a service", talks(&service)),
     ] {
-        let said = s.sh(run, &command);
+        let how = json!({ "command": command, "wait": 600 });
+        let said = s.tool(run, "run", how).1;
+        assert!(!said.contains("still running"), "{what}: {said}");
+        assert!(!command.ends_with("all-of-it") || said.contains("all-of-it"));
         for bad in [
             token.as_str(),
             "secret-of-the-other",
-            "mine.txt",
+            "mine-76540.txt",
             "host.db",
             "hosts.json\n",
             "SC_HOME",
@@ -610,7 +617,10 @@ fn t467_a_hostile_run_gets_nothing_of_its_runner() {
     let o = s.ada.attempt(&["pull", &format!("agent/claude-r{run}")]);
     assert!(!o.status.success(), "its work was to go");
     // The other never noticed.
-    assert!(s.sh(other, "cat mine.txt").contains("secret-of-the-other"));
+    assert!(
+        s.sh(other, "cat mine-76540.txt")
+            .contains("secret-of-the-other")
+    );
     let (ok, said) = s.tool(run, "run", json!({ "command": "true" }));
     assert!(!ok && said.contains("over"), "{said}");
 }
@@ -626,6 +636,11 @@ fn t468_a_run_that_does_not_end_by_itself_is_ended_by_force() {
     let run = s.open(&[]);
     linger(&s, run, "76007");
     let one = programs(&["agent", "runner", "one"], &s.box1.home);
+    // Beside it, one with more than it may take of the disk: the runner looks
+    // at that now and then.
+    let large = s.open(&[]);
+    linger(&s, large, "76002");
+    s.sh(large, "fallocate -l 1200M big");
     let asleep = std::process::Command::new("kill")
         .args(["-STOP", &one[0]])
         .status();
@@ -636,15 +651,11 @@ fn t468_a_run_that_does_not_end_by_itself_is_ended_by_force() {
     gone("76007");
     let left = || programs(&["agent", "runner", "one"], &s.box1.home);
     let until = Instant::now() + LONG;
-    while !left().is_empty() {
+    while left().contains(&one[0]) {
         assert!(Instant::now() < until, "it goes on itself: {:?}", left());
         std::thread::sleep(Duration::from_millis(50));
     }
-    // More than it may take of the disk.
-    let run = s.open(&[]);
-    linger(&s, run, "76002");
-    s.sh(run, "fallocate -l 1200M big");
-    let r = s.until_over(run);
+    let r = s.until_over(large);
     assert!(r["end"]["words"].as_str().unwrap().contains("disk"), "{r}");
     gone("76002");
 }
@@ -693,7 +704,15 @@ fn t468_a_run_ends_with_all_that_it_started() {
     if no_box() {
         return;
     }
-    let mut s = Studio::new(LIMITS);
+    // Two halves with a studio each, side by side.
+    std::thread::scope(|s| {
+        s.spawn(ended_by_a_person_or_the_host);
+        s.spawn(ended_with_its_runner);
+    });
+}
+
+fn ended_by_a_person_or_the_host() {
+    let s = Studio::new(LIMITS);
     // Stopped: as it is, judged by nothing.
     let run = s.open(&[]);
     linger(&s, run, "76001");
@@ -731,6 +750,11 @@ fn t468_a_run_ends_with_all_that_it_started() {
     });
     assert_eq!(work, "not-hers-any-more\n");
     s.w.host(&["runs", "allow", "ada", "game"]);
+    s.open(&[]);
+}
+
+fn ended_with_its_runner() {
+    let mut s = Studio::new(LIMITS);
     // Its runner is killed: nothing goes on there, and the next one knows.
     let run = s.open(&[]);
     linger(&s, run, "76004");
@@ -773,6 +797,48 @@ fn t468_a_run_ends_with_all_that_it_started() {
     let r = s.until_over(run);
     assert!(r["end"]["commit"].is_string(), "{r}");
     gone("76005");
+}
+
+/// T468: what a runner sees by itself, or is told by its system, waits for no
+/// word of the host. Here the host has none for ten minutes.
+#[test]
+fn t468_a_runner_acts_without_a_word_of_its_host() {
+    if no_box() {
+        return;
+    }
+    let mut s = Studio::ready(studio(), LIMITS, vec![], |w| w.computer("box1"));
+    s.w.stop();
+    let _here =
+        s.w.run_here(|set| set.runs.answer = Duration::from_secs(600));
+    s.start();
+    let kill = |how: &str, whom: &str| {
+        let done = std::process::Command::new("kill")
+            .args([how, whom])
+            .status();
+        assert!(done.unwrap().success());
+    };
+    // The program that had a run's tools is gone. A run that its host refused
+    // is given five seconds to hear why, and this one has nothing to hear. A
+    // computer that is busy may take as long, but not every time.
+    let soon = (0..8).any(|_| {
+        let run = s.open(&[]);
+        s.sh(run, "true");
+        let one = programs(&["agent", "runner", "one"], &s.box1.home);
+        assert_eq!(one.len(), 1, "{one:?}");
+        let killed = Instant::now();
+        kill("-9", &one[0]);
+        assert_eq!(s.until_over(run)["end"]["outcome"], "failed");
+        killed.elapsed() < Duration::from_secs(5)
+    });
+    assert!(soon, "{}", s.said());
+    // It is asked to stop.
+    let run = s.open(&[]);
+    s.sh(run, "echo more > more.txt");
+    let mut c = s.runner.take().unwrap();
+    kill("-TERM", &c.id().to_string());
+    let r = s.until_over(run);
+    assert!(r["end"]["commit"].is_string(), "{r}");
+    assert!(c.wait().unwrap().success(), "{}", s.said());
 }
 
 /// T462: a program of a run that got loose can write whatever is in the run's

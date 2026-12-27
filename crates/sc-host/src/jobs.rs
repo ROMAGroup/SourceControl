@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+use tokio::sync::broadcast;
 
 words! {
     /// Where a job stands.
@@ -669,6 +670,8 @@ struct Desk {
     n: usize,
     here: Mutex<Here>,
     changed: Condvar,
+    /// The id of each job that ended.
+    ended: broadcast::Sender<i64>,
     closing: AtomicBool,
     threads: Mutex<Vec<JoinHandle<()>>>,
 }
@@ -720,6 +723,8 @@ const WAIT: Duration = Duration::from_secs(10);
 /// How often idle workers look for work nobody told them of (from another
 /// program, or after a pause).
 const LOOK: Duration = Duration::from_millis(500);
+/// So many ends are kept for whoever does not listen for a moment.
+const ENDED: usize = 256;
 
 impl Workers {
     /// Takes back what an earlier host left and starts `n` workers.
@@ -738,6 +743,7 @@ impl Workers {
             n: n.max(1),
             here: Mutex::default(),
             changed: Condvar::new(),
+            ended: broadcast::channel(ENDED).0,
             closing: AtomicBool::new(false),
             threads: Mutex::default(),
         });
@@ -751,6 +757,11 @@ impl Workers {
     /// their code has not returned.
     pub fn hung(&self) -> usize {
         self.desk.here().hung.len()
+    }
+
+    /// Hears the id of each job that ends from now on: its answer is there.
+    pub fn ended(&self) -> broadcast::Receiver<i64> {
+        self.desk.ended.subscribe()
     }
 
     /// Wakes a worker: a job was just added.
@@ -935,6 +946,7 @@ impl Desk {
         here.hung.retain(|h| h.holder != holder);
         drop(here);
         self.changed.notify_all();
+        let _ = self.ended.send(job.id);
         if let Some(then) = how.then.filter(|_| ended) {
             let _ = catch_unwind(AssertUnwindSafe(|| then()));
         }

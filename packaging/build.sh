@@ -37,15 +37,19 @@ sign() {
   fi
 }
 
-echo "==> sc"
+echo "==> sc and the app, at the same time"
+(cd app && flutter pub get --enforce-lockfile &&
+  flutter build "$system" --release --build-name "$version" --build-number 0) >target/app-build.txt 2>&1 &
+app=$!
 # Windows: with Microsoft's C library inside, sc.exe works alone in any folder.
 if [ "$system" = windows ]; then export RUSTFLAGS="-C target-feature=+crt-static"; fi
-CARGO_PROFILE_RELEASE_STRIP=symbols cargo build --release --locked -p sc
+built=yes
+CARGO_PROFILE_RELEASE_STRIP=symbols cargo build --release --locked -p sc || built=no
 unset RUSTFLAGS
-
 echo "==> the app"
-(cd app && flutter pub get --enforce-lockfile &&
-  flutter build "$system" --release --build-name "$version" --build-number 0)
+wait "$app" || built=no
+cat target/app-build.txt
+if [ "$built" = no ]; then exit 1; fi
 if [ "$system" = windows ]; then
   cp -R app/build/windows/x64/runner/Release/. "$files/"
   # Microsoft's C++ library, which not every computer has. Microsoft lets it

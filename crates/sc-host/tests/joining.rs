@@ -5,7 +5,7 @@ mod hosted;
 #[path = "hosted/programs.rs"]
 mod programs;
 
-use hosted::{ca, private};
+use hosted::{LONG, ca, private};
 use programs::*;
 use rcgen::{CertificateParams, KeyPair};
 use sc::host::{Client, Way};
@@ -20,7 +20,7 @@ use sc_host::dir::{DataDir, Use};
 use sc_host::setup::{self, About};
 use serde_json::Value;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const DAY: i64 = 24 * 3_600_000;
 
@@ -285,7 +285,21 @@ fn t367_a_computer_keeps_one_sign_in_whatever_it_does() {
         tx.run(old, [now_ms()])?;
         Ok(())
     });
-    std::thread::sleep(Duration::from_secs(8));
+    // It looks at the queue again, and what it finds there it lands.
+    pc.sc(&["branch", "more"]);
+    pc.sc(&["switch", "more"]);
+    pc.write("b.txt", "b");
+    pc.sc(&["commit", "-m", "b"]);
+    pc.sc(&["queue", "add", "more"]);
+    let until = Instant::now() + LONG;
+    let landed = || {
+        let s: Value = serde_json::from_str(&pc.sc(&["queue", "--json"])).unwrap();
+        s["recent"][0]["state"] == "landed"
+    };
+    while !landed() {
+        assert!(Instant::now() < until, "{}", pc.read("../lander.txt"));
+        std::thread::sleep(Duration::from_millis(100));
+    }
     let runs = lander.try_wait().unwrap().is_none();
     lander.kill().unwrap();
     lander.wait().unwrap();

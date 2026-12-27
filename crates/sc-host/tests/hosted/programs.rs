@@ -5,12 +5,15 @@ use crate::hosted::LONG;
 pub use crate::hosted::free_port;
 use sc_host::accounts::AccountError;
 use sc_host::db::{self, Db, Tx};
-use sc_host::dir::DataDir;
+use sc_host::dir::{DataDir, Use};
+use sc_host::jobs::Limits;
+use sc_host::server::{Server, Settings};
+use sc_host::{clock, setup, uploads};
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 #[path = "exe.rs"]
 mod exe;
@@ -58,6 +61,11 @@ pub struct World {
     pub port: u16,
     pub more: Vec<(&'static str, String)>,
     pub host: Option<Child>,
+}
+
+/// A host in this program.
+pub struct Here {
+    _rt: tokio::runtime::Runtime,
 }
 
 impl Drop for World {
@@ -134,6 +142,25 @@ impl World {
         }
         std::thread::spawn(move || for _ in lines {});
         self.host = Some(child);
+    }
+
+    /// The same host, in this program: with settings that nobody can give the
+    /// other. It goes on as long as what this returns.
+    pub fn run_here(&self, change: impl FnOnce(&mut Settings)) -> Here {
+        let dir = Arc::new(DataDir::open(&self.root.join("data"), Use::Host).unwrap());
+        let f = setup::renew(&dir, clock::now_ms()).unwrap();
+        let db = Arc::new(Db::open(&dir, db::Settings::default()).unwrap());
+        let limits = Limits::default();
+        let ws = uploads::workers(dir.clone(), db.clone(), limits.clone(), 4).unwrap();
+        let mut set = Settings::new(f.cert, f.key);
+        set.floor = 0;
+        change(&mut set);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let at = ([127, 0, 0, 1], self.port).into();
+        let s = Server::bind(dir, db, (ws, limits), at, set, Box::new(|_| {}));
+        let s = rt.block_on(s).unwrap();
+        rt.spawn(s.run(std::future::pending()));
+        Here { _rt: rt }
     }
 
     pub fn stop(&mut self) {

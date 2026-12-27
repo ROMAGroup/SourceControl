@@ -5,6 +5,7 @@ mod hosted;
 mod programs;
 
 use programs::*;
+use sc_host::limits::Rate;
 use serde_json::Value;
 use std::path::Path;
 use std::sync::atomic::Ordering::Relaxed;
@@ -1294,6 +1295,9 @@ fn between(w: &World, first: impl Fn() + Send + 'static) -> u16 {
             let a = a.unwrap();
             first();
             let b = std::net::TcpStream::connect(("127.0.0.1", host)).unwrap();
+            // As `sc` and the host do: a small message goes at once.
+            a.set_nodelay(true).unwrap();
+            b.set_nodelay(true).unwrap();
             for (mut from, mut to) in [(a.try_clone().unwrap(), b.try_clone().unwrap()), (b, a)] {
                 std::thread::spawn(move || {
                     let _ = std::io::copy(&mut from, &mut to);
@@ -1312,7 +1316,15 @@ fn between(w: &World, first: impl Fn() + Send + 'static) -> u16 {
 fn t416_whoever_sends_lists_without_a_pause_is_taken_out_all_the_same() {
     use std::sync::Arc;
     use std::sync::atomic::AtomicUsize;
-    let w = studio();
+    let mut w = studio();
+    // Nothing slows him down: how many changes one sign-in may send is T335's.
+    w.stop();
+    let _here = w.run_here(|s| {
+        s.rates.heavy = [Rate {
+            burst: 1e9,
+            each_second: 1e9,
+        }; 4];
+    });
     let ada = started(&w);
     let mal = member(&w, "mal");
     let_in(&mal, &ada);

@@ -119,9 +119,10 @@ impl Line {
     }
 }
 
-/// How often the queue is looked at again while nothing happens.
+/// How often the queue is looked at again while nothing happens. On a host this
+/// is the first pause after something did ([`Pauses`]).
 const POLL: Duration = Duration::from_secs(1);
-/// The same when it is on a host.
+/// The longest of those.
 const FAR_POLL: Duration = Duration::from_secs(4);
 /// Finished entries shown to people; `--json` has more.
 const SHOWN_DONE: usize = 8;
@@ -498,9 +499,40 @@ fn work(mut lander: Lander, once: bool, json: bool, poll: Duration) -> Res {
         }
     });
     let is_stopped = || stopped.load(std::sync::atomic::Ordering::SeqCst);
+    let rest = |time| pause(time, &is_stopped);
+    go(|| lander.step(), once, json, poll, &is_stopped, rest)
+}
+
+/// The pauses of a lander while nothing happens, or its host is away: a second,
+/// then twice as long each time.
+struct Pauses(Duration);
+
+impl Pauses {
+    fn new() -> Pauses {
+        Pauses(POLL)
+    }
+
+    /// The next one, `longest` at most.
+    fn next(&mut self, longest: Duration) -> Duration {
+        let now = self.0.min(longest);
+        self.0 = now * 2;
+        now
+    }
+}
+
+/// [`work`], with the lander's `next` step and a way to `rest`.
+fn go(
+    mut next: impl FnMut() -> Result<Step, RepoError>,
+    once: bool,
+    json: bool,
+    poll: Duration,
+    is_stopped: &impl Fn() -> bool,
+    mut rest: impl FnMut(Duration),
+) -> Res {
     let (mut told, mut away) = (None, None);
+    let mut pauses = Pauses::new();
     loop {
-        let step = match lander.step() {
+        let step = match next() {
             Err(_) if is_stopped() => break,
             // Another command is taking its time there; it ends by itself.
             Err(RepoError::Locked(_)) if !once => continue,
@@ -510,7 +542,7 @@ fn work(mut lander: Lander, once: bool, json: bool, poll: Duration) -> Res {
                     eprintln!("{why}; what waits stays in line, and this goes on by itself");
                 }
                 away = Some(why);
-                pause(FAR_POLL, &is_stopped);
+                rest(pauses.next(FAR_POLL));
                 continue;
             }
             r => r?,
@@ -532,7 +564,9 @@ fn work(mut lander: Lander, once: bool, json: bool, poll: Duration) -> Res {
             if once {
                 return Ok(ExitCode::SUCCESS);
             }
-            pause(poll, &is_stopped);
+            rest(pauses.next(poll));
+        } else {
+            pauses = Pauses::new();
         }
     }
     if !json {
@@ -743,5 +777,45 @@ fn print_status(s: &QueueStatus) {
     }
     if s.waiting.is_empty() && s.recent.is_empty() {
         println!("  empty. Put a branch in line with `sc queue add <branch>`");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// How long a lander rests, in seconds, when its steps are these: `i`dle,
+    /// `a`way, or one that lands something.
+    fn rests(steps: &str, poll: Duration) -> Vec<u64> {
+        let (mut left, mut rests) = (steps.chars(), vec![]);
+        let over = std::cell::Cell::new(false);
+        let next = || {
+            let step = left.next();
+            over.set(left.as_str().is_empty());
+            match step.unwrap() {
+                'i' => Ok(Step::Idle { why: None }),
+                'a' => Err(RepoError::Away("nobody is there".into())),
+                _ => Ok(Step::Landed {
+                    entries: vec![1],
+                    commit: "c".repeat(64),
+                }),
+            }
+        };
+        let rest = |time: Duration| rests.push(time.as_secs());
+        // The last step is one that is stopped, which comes to no rest.
+        let _ended = go(next, false, true, poll, &|| over.get(), rest).unwrap();
+        rests
+    }
+
+    /// A lander looks again soon after something happened, and no matter how
+    /// long nothing did, or its host was away, every four seconds after that.
+    #[test]
+    fn a_lander_rests_longer_each_time_but_never_long() {
+        assert_eq!(rests("iiiiii-iii-", FAR_POLL), [1, 2, 4, 4, 4, 4, 1, 2, 4]);
+        assert_eq!(rests("aaaaaa-aaa-", FAR_POLL), [1, 2, 4, 4, 4, 4, 1, 2, 4]);
+        // One after the other: what is away does not come back sooner.
+        assert_eq!(rests("iiiaai-", FAR_POLL), [1, 2, 4, 4, 4, 4]);
+        // In a directory there is nobody to spare.
+        assert_eq!(rests("iiii-i-", POLL), [1; 5]);
     }
 }

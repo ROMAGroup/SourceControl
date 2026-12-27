@@ -22,6 +22,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const SOON: Duration = Duration::from_secs(10);
+/// For what a test waits for, and nothing else there: a slow computer can need
+/// longer than that for a sign-in.
+const SHORT: Duration = Duration::from_secs(3);
 
 fn by(person: &str) -> By {
     By {
@@ -758,61 +761,79 @@ async fn t463_a_run_ends_with_the_right_to_it() {
         ("token", |tx, id| accounts::revoke(tx, id).map(|_| ())),
         ("runner", |tx, _| accounts::set_active(tx, "box1", false)),
     ];
+    // Each on a host of its own, side by side: most of it is waiting.
+    let mut all = tokio::task::JoinSet::new();
+    all.spawn(what_her_agent_started_ends_too("off"));
+    all.spawn(what_her_agent_started_ends_too("read"));
+    all.spawn(what_was_done_there_is_hidden());
+    all.spawn(a_renewed_sign_in_takes_no_run_with_it());
+    all.spawn(nor_does_one_that_ran_out());
     for (what, change) in takes {
-        let w = World::new(|_| {}).await;
-        let o = w.working("one").await;
-        let mut c = w.sign_in(&o.pass).await;
-        let token = w.ada.0;
-        w.h.db
-            .write("take away", LONG, move |tx| change(tx, token))
-            .unwrap();
-        // At once for what it asks, and without asking within seconds.
-        let refs = c
-            .ask::<Refs>(&Ask::Refs {
-                repository: "game".into(),
-            })
-            .await;
-        assert!(refs.is_err(), "{what}");
-        assert!(w.h.sign_in(&o.pass).await.is_err(), "{what}");
-        let end = Instant::now() + SOON;
-        while !w.h.db.read("runs", runs::open).unwrap().is_empty() {
-            assert!(Instant::now() < end, "{what}: it goes on");
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        if what != "runner" {
-            let over = w.take(&[o.run]).await.over;
-            let gone = RunGone {
-                run: o.run,
-                discard: false,
-            };
-            assert_eq!(over, [gone], "{what}: its runner keeps what was done");
-        }
-        w.h.end().await;
+        all.spawn(async move {
+            let w = World::new(|_| {}).await;
+            let o = w.working("one").await;
+            let mut c = w.sign_in(&o.pass).await;
+            let token = w.ada.0;
+            w.h.db
+                .write("take away", LONG, move |tx| change(tx, token))
+                .unwrap();
+            // At once for what it asks, and without asking within seconds.
+            let refs = c
+                .ask::<Refs>(&Ask::Refs {
+                    repository: "game".into(),
+                })
+                .await;
+            assert!(refs.is_err(), "{what}");
+            assert!(w.h.sign_in(&o.pass).await.is_err(), "{what}");
+            let end = Instant::now() + SOON;
+            while !w.h.db.read("runs", runs::open).unwrap().is_empty() {
+                assert!(Instant::now() < end, "{what}: it goes on");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            if what != "runner" {
+                let over = w.take(&[o.run]).await.over;
+                let gone = RunGone {
+                    run: o.run,
+                    discard: false,
+                };
+                assert_eq!(over, [gone], "{what}: its runner keeps what was done");
+            }
+            drop(c);
+            w.h.end().await;
+        });
     }
-    // What her agent started lives from her rights as well.
-    for what in ["off", "read"] {
-        let w = World::new(|_| {}).await;
-        w.h.db
-            .write("allow", LONG, |tx| {
-                accounts::add_account(tx, "ada-bot", Some(("ada", "a-model-1")), false, 0)?;
-                accounts::set_grant(tx, "ada-bot", "game", Some(Push))?;
-                runs::set_starter(tx, "ada-bot", "game", 1)
-            })
-            .unwrap();
-        let mut c = w.sign_in(&w.h.token("ada-bot").1).await;
-        let _: RunIs = c.ask(&begin("game", "one", wish("mend it"))).await.unwrap();
-        let o = w.take(&[]).await.take.unwrap();
-        assert!(w.h.sign_in(&o.pass).await.is_ok());
-        w.h.db
-            .write("take away", LONG, move |tx| match what {
-                "off" => accounts::set_active(tx, "ada", false),
-                _ => accounts::set_grant(tx, "ada", "game", Some(Read)),
-            })
-            .unwrap();
-        assert!(w.h.sign_in(&o.pass).await.is_err(), "{what}");
-        w.h.end().await;
+    while let Some(one) = all.join_next().await {
+        one.unwrap();
     }
-    // Nor may she see any more what was done there, as long as that is so.
+}
+
+/// What her agent started lives from her rights as well.
+async fn what_her_agent_started_ends_too(what: &'static str) {
+    let w = World::new(|_| {}).await;
+    w.h.db
+        .write("allow", LONG, |tx| {
+            accounts::add_account(tx, "ada-bot", Some(("ada", "a-model-1")), false, 0)?;
+            accounts::set_grant(tx, "ada-bot", "game", Some(Push))?;
+            runs::set_starter(tx, "ada-bot", "game", 1)
+        })
+        .unwrap();
+    let mut c = w.sign_in(&w.h.token("ada-bot").1).await;
+    let _: RunIs = c.ask(&begin("game", "one", wish("mend it"))).await.unwrap();
+    let o = w.take(&[]).await.take.unwrap();
+    assert!(w.h.sign_in(&o.pass).await.is_ok());
+    w.h.db
+        .write("take away", LONG, move |tx| match what {
+            "off" => accounts::set_active(tx, "ada", false),
+            _ => accounts::set_grant(tx, "ada", "game", Some(Read)),
+        })
+        .unwrap();
+    assert!(w.h.sign_in(&o.pass).await.is_err(), "{what}");
+    drop(c);
+    w.h.end().await;
+}
+
+/// Nor may she see any more what was done there, as long as that is so.
+async fn what_was_done_there_is_hidden() {
     let w = World::new(|_| {}).await;
     let o = w.working("one").await;
     let mut c = w.sign_in(&w.ada.1).await;
@@ -830,10 +851,13 @@ async fn t463_a_run_ends_with_the_right_to_it() {
     grant(Some(Read)).await;
     let r: RunIs = c.ask(&look).await.unwrap();
     assert_eq!(r.why.as_deref(), Some("the right to it was taken away"));
+    drop(c);
     w.h.end().await;
-    // A sign-in that runs out takes no run with it, nor does one that is
-    // renewed, twice even; when somebody ends any of that line, it does. The
-    // same with the runner's.
+}
+
+/// A sign-in that is renewed, twice even, takes no run with it; when somebody
+/// ends any of that line, it does. The same with the runner's.
+async fn a_renewed_sign_in_takes_no_run_with_it() {
     let w = World::new(|_| {}).await;
     let o = w.working("one").await;
     for (first, who) in [(w.ada.1.clone(), "ada"), (w.box1.clone(), "box1")] {
@@ -866,6 +890,9 @@ async fn t463_a_run_ends_with_the_right_to_it() {
         }
     }
     w.h.end().await;
+}
+
+async fn nor_does_one_that_ran_out() {
     let w = World::new(|_| {}).await;
     let o = w.working("one").await;
     let id = w.ada.0;
@@ -938,7 +965,7 @@ async fn t463_a_push_that_began_before_does_not_land_after() {
 /// there, and its owner can see that there was one.
 #[tokio::test(flavor = "multi_thread")]
 async fn t461_a_copy_of_a_runners_sign_in_shows_itself() {
-    let w = World::new(|_| {}).await;
+    let w = World::new(|s| s.runs.answer = SHORT).await;
     let o = w.working("one").await;
     w.start("two").await;
     let as_other = |after: Option<&str>| Ask::RunTake {
@@ -959,8 +986,14 @@ async fn t461_a_copy_of_a_runners_sign_in_shows_itself() {
     // asked.
     let mut ada = w.sign_in(&w.ada.1).await;
     let harness = tokio::spawn(async move {
-        let r: RunSaid = ada.ask(&say(1, 1, "mine?")).await.unwrap();
-        r.text
+        // As a harness does: again, until there is an answer.
+        let end = Instant::now() + LONG;
+        loop {
+            let r: RunSaid = ada.ask(&say(1, 1, "mine?")).await.unwrap();
+            if r.text.is_some() || Instant::now() > end {
+                return r.text;
+            }
+        }
     });
     let mut end = is_over(
         o.run,
@@ -995,13 +1028,14 @@ async fn t461_a_copy_of_a_runners_sign_in_shows_itself() {
     assert_eq!(w.look(o.run).await.state, "over");
     let f = no(c.ask::<RunOrders>(&take(1, &[])).await);
     assert_eq!(f.0, FaultKind::Busy, "now that one is the other");
+    drop((c, box1));
     w.h.end().await;
 }
 
 /// T461: a runner that is for some repositories sees no other's code.
 #[tokio::test(flavor = "multi_thread")]
 async fn t461_a_runner_works_only_where_it_is_let() {
-    let w = World::new(|_| {}).await;
+    let w = World::new(|s| s.runs.answer = Duration::from_secs(1)).await;
     w.h.db
         .write("a third", LONG, |tx| {
             runs::add_runner(tx, "box3", &["hidden".into()]).map(drop)
@@ -1012,6 +1046,7 @@ async fn t461_a_runner_works_only_where_it_is_let() {
     // It waits a while, and gets none.
     let r: RunOrders = c.ask(&take(1, &[])).await.unwrap();
     assert_eq!(r.take, None);
+    drop(c);
     assert_eq!(w.take(&[]).await.take.unwrap().run, 1);
     // Nobody waits for a runner that does not come.
     for name in ["box1", "box2"] {
@@ -1022,6 +1057,7 @@ async fn t461_a_runner_works_only_where_it_is_let() {
     let ask = begin("game", "two", wish("mend it"));
     let why = no(c.ask::<RunIs>(&ask).await).1;
     assert!(why.contains("no runner that works for game"), "{why}");
+    drop(c);
     w.h.end().await;
 }
 
@@ -1129,23 +1165,37 @@ async fn t464_a_run_goes_on_when_the_host_was_started_anew() {
 /// come home where nothing speaks against that.
 #[tokio::test(flavor = "multi_thread")]
 async fn t465_what_is_left_alone_ends() {
-    let short = Duration::from_secs(3);
-    let w = World::new(|s| s.runs.untaken = short).await;
+    // Each on a host of its own, side by side: most of it is waiting.
+    let all = [
+        tokio::spawn(nobody_took_it()),
+        tokio::spawn(its_runner_went_silent()),
+        tokio::spawn(its_harness_went_silent()),
+        tokio::spawn(its_time_was_up()),
+    ];
+    for one in all {
+        one.await.unwrap();
+    }
+}
+
+async fn nobody_took_it() {
+    let w = World::new(|s| s.runs.untaken = SHORT).await;
     let r = w.start("one").await;
     let is = w.until(r.run, "over").await;
     assert_eq!(is.why.as_deref(), Some("no runner took it"));
     w.h.end().await;
+}
 
-    // Only what is waited for is short here: a slow computer can need longer
-    // than that for a sign-in, and then something else would be over.
-    let w = World::new(|s| s.runs.runner = short).await;
+async fn its_runner_went_silent() {
+    let w = World::new(|s| s.runs.runner = SHORT).await;
     w.start("one").await;
     let o = w.take(&[]).await.take.unwrap();
     let is = w.until(o.run, "over").await;
     assert_eq!(is.why.as_deref(), Some("its runner went silent"));
     w.h.end().await;
+}
 
-    let w = World::new(|s| s.runs.harness = short).await;
+async fn its_harness_went_silent() {
+    let w = World::new(|s| s.runs.harness = SHORT).await;
     w.start("one").await;
     let o = w.take(&[]).await.take.unwrap();
     let is = w.until(o.run, "ending").await;
@@ -1179,8 +1229,10 @@ async fn t465_what_is_left_alone_ends() {
     w.until(o.run, "over").await;
     assert!(w.h.sign_in(&o.pass).await.is_err());
     w.h.end().await;
+}
 
-    // Its time is up; and no runner makes it longer than was asked for.
+/// And no runner makes it longer than was asked for.
+async fn its_time_was_up() {
     let w = World::new(|_| {}).await;
     let o = w.working("one").await;
     assert!(o.left <= 60 * 60_000, "{}", o.left);

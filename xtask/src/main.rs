@@ -444,9 +444,13 @@ struct Test<'a> {
 }
 
 impl Test<'_> {
-    fn command(&self) -> Command {
+    /// `temp`: where its temporary files go, if not where everybody's do.
+    fn command(&self, temp: Option<&Path>) -> Command {
         let mut c = command(self.bin);
         c.args(["--test-threads=1", "--exact", &self.name]);
+        for name in ["TMPDIR", "TEMP", "TMP"] {
+            c.envs(temp.map(|t| (name, t)));
+        }
         c
     }
 }
@@ -555,18 +559,20 @@ fn run_each(bins: &[TestBinary], cores: usize) -> Tests {
         }
     }
     let wide = [cores, cores * 2];
+    let mut places = places(std::env::var_os(TEMPS));
     std::thread::scope(|s| {
         for (mut lane, wide) in lanes.into_iter().zip(wide) {
             lane.sort_by_key(|t| start_order(&t.name));
             let queue = std::sync::Arc::new(Mutex::new(lane.into_iter()));
             for _ in 0..wide {
-                let (queue, ran) = (queue.clone(), &ran);
+                let (queue, ran, place) = (queue.clone(), &ran, places.next());
                 s.spawn(move || {
                     loop {
                         let next = queue.lock().unwrap().next();
                         let Some(test) = next else { break };
+                        let mut c = test.command(place.as_deref());
                         let began = Instant::now();
-                        let r = run_limited(&mut test.command(), LIMIT, LEFT);
+                        let r = run_limited(&mut c, LIMIT, LEFT);
                         let mut ran = ran.lock().unwrap();
                         match tell(&test, r, began.elapsed()) {
                             true => ran.passed += 1,
@@ -578,6 +584,22 @@ fn run_each(bins: &[TestBinary], cores: usize) -> Tests {
         }
     });
     ran.into_inner().unwrap()
+}
+
+/// Folders for temporary files, as `PATH` lists folders. Tests that run at the
+/// same time use different ones, as far as there are enough: on Windows whoever
+/// flushes a file waits for all that its file system has under way, so on one
+/// they wait for each other (platforms.yml has a file system for each).
+const TEMPS: &str = "SC_TEST_TEMPS";
+
+/// Those of [`TEMPS`] in turns, or nothing if there are none.
+fn places(all: Option<std::ffi::OsString>) -> impl Iterator<Item = std::path::PathBuf> {
+    let all: Vec<_> = all.iter().flat_map(std::env::split_paths).collect();
+    all.into_iter()
+        .filter(|p| !p.as_os_str().is_empty())
+        .collect::<Vec<_>>()
+        .into_iter()
+        .cycle()
 }
 
 /// [`tests_of`] each of them, `jobs` at a time.
@@ -1292,6 +1314,30 @@ mod tests {
         std::fs::remove_file(&enough).unwrap();
     }
 
+    /// Each of those that run at the same time has temporary files of its own,
+    /// as far as there are places, and all of them go somewhere.
+    #[test]
+    fn tests_at_the_same_time_use_different_places() {
+        let two = std::env::join_paths(["a", "", "b"]).unwrap();
+        let some: Vec<_> = super::places(Some(two)).take(3).collect();
+        assert_eq!(some, ["a", "b", "a"].map(std::path::PathBuf::from));
+        assert_eq!(super::places(None).next(), None);
+        assert_eq!(super::places(Some("".into())).next(), None);
+        let bin = super::TestBinary {
+            target: "t.rs".into(),
+            exe: "t".into(),
+            dir: ".".into(),
+        };
+        let name = "x".into();
+        let test = super::Test { bin: &bin, name };
+        let temps = |c: super::Command| {
+            let has = |n: &str| c.get_envs().any(|(k, v)| k == n && v == Some("a".as_ref()));
+            ["TMPDIR", "TEMP", "TMP"].map(has)
+        };
+        assert_eq!(temps(test.command(Some(&some[0]))), [true; 3]);
+        assert_eq!(temps(test.command(None)), [false; 3]);
+    }
+
     #[test]
     fn test_binaries_reads_cargo_json() {
         let json = concat!(
@@ -1691,7 +1737,7 @@ mod tests {
                 bin: &bin,
                 name: name.into(),
             };
-            let ran = super::run_limited(&mut test.command(), super::LIMIT, super::LEFT);
+            let ran = super::run_limited(&mut test.command(None), super::LIMIT, super::LEFT);
             let ran = ran.map(|mut r| {
                 change(&mut r);
                 r
