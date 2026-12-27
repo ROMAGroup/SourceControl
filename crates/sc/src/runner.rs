@@ -914,6 +914,16 @@ impl All {
         }
     }
 
+    /// Ends those that the host says are to end.
+    fn told(&self, o: &RunOrders) {
+        for gone in &o.over {
+            self.with(gone.run, |l| l.kill("the host ended it", !gone.discard));
+        }
+        for (id, why) in &o.end {
+            self.with(*id, |l| l.end(why));
+        }
+    }
+
     /// Takes no more, and ends those there are.
     fn stop(&self) {
         self.stopping.store(true, SeqCst);
@@ -1210,12 +1220,7 @@ fn take<'s, 'e: 's>(
         }
         *locked(heard) = Instant::now();
         after = None;
-        for gone in &o.over {
-            all.with(gone.run, |l| l.kill("the host ended it", !gone.discard));
-        }
-        for (id, why) in &o.end {
-            all.with(*id, |l| l.end(why));
-        }
+        all.told(&o);
         // The same until it is done; without this it would ask without a pause.
         if o.take.is_none() && !(o.end.is_empty() && o.over.is_empty()) {
             std::thread::sleep(Duration::from_secs(1));
@@ -1823,36 +1828,70 @@ mod tests {
     /// looked at meanwhile: whoever works on one run holds up none of them.
     #[test]
     fn t468_who_ends_one_run_does_not_hold_up_the_others() {
-        let live = Live {
-            child: Mutex::default(),
-            to: Mutex::default(),
-            group: None,
-            dir: PathBuf::new(),
-            apart: Apart {
-                me: PathBuf::new(),
-                hide: None,
-            },
-            until: Instant::now(),
-            ending: Mutex::default(),
-            killed: Mutex::default(),
+        let live = || {
+            Arc::new(Live {
+                child: Mutex::default(),
+                to: Mutex::default(),
+                group: None,
+                dir: PathBuf::new(),
+                apart: Apart {
+                    me: PathBuf::new(),
+                    hide: None,
+                },
+                until: Instant::now(),
+                ending: Mutex::default(),
+                killed: Mutex::default(),
+            })
         };
+        let (over, ends) = (live(), live());
+        let runs = [
+            (1, Some(over.clone())),
+            (2, Some(ends.clone())),
+            // One that has not begun.
+            (3, None),
+        ];
         let all = All {
-            runs: Mutex::new([(1, Some(Arc::new(live))), (2, None)].into()),
+            runs: Mutex::new(runs.into()),
             stopping: AtomicBool::new(false),
         };
-        let mut n = 0;
-        all.with(1, |_| {
-            n += 1;
-            assert!(all.runs.try_lock().is_ok());
+        // 4 is not there.
+        let gone = |run| crate::sync::RunGone {
+            run,
+            discard: false,
+        };
+        let orders = RunOrders {
+            take: None,
+            over: [3, 4, 1].map(gone).into(),
+            end: [3, 4, 2].map(|run| (run, "enough".to_owned())).into(),
+        };
+        // To end either it has to say something to it, and here it can't yet.
+        let holds = [&over, &ends].map(|l| locked(&l.to));
+        std::thread::scope(|s| {
+            let telling = s.spawn(|| all.told(&orders));
+            let at_work = |is: &dyn Fn() -> bool| {
+                let until = Instant::now() + Duration::from_secs(60);
+                while !is() && Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                // Whoever looks after the others gets their list at once.
+                (is(), all.runs.try_lock().is_ok(), telling.is_finished())
+            };
+            let [first, second] = holds;
+            let one = at_work(&|| locked(&over.killed).is_some());
+            drop(first);
+            // What it was told is held while it is being told.
+            let two = at_work(&|| ends.ending.try_lock().is_err());
+            drop(second);
+            assert_eq!([one, two], [(true, true, false); 2]);
         });
+        assert!(locked(&ends.ending).as_ref().unwrap().1 == "enough");
+        // Those that end because the runner does, and those over their limits.
+        let mut n = 0;
         all.each(|id, _| {
             n += id;
             assert!(all.runs.try_lock().is_ok());
         });
-        assert_eq!(n, 2);
-        // One that has not begun, and one that is not there.
-        all.with(2, |_| unreachable!());
-        all.with(3, |_| unreachable!());
+        assert_eq!(n, 3);
     }
 
     /// Nothing of a run is there any more when its work is brought: not even

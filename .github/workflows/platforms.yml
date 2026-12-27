@@ -36,22 +36,12 @@ jobs:
       matrix:
         os: [windows-latest] # macos-latest paused, see the note at the top
         # The parts that ci.yml runs on Linux (xtask), which together are every
-        # test, some of them in shares. In one job, one test program after the
-        # other, they took 55 to 97 minutes (2026-12-25). A machine that has
-        # less to test has less to build, too. The one with `unit` also does what
-        # isn't a test of the workspace.
-        parts:
-          - unit
-          - core:1/2
-          - core:2/2
-          - found:1/2
-          - outside-found found:2/2
-          - outside
-          - queue:1/2
-          - queue:2/2
-          - host:1/3
-          - host:2/3
-          - host:3/3 runs
+        # test. In one job, one test program after the other, they took 55 to
+        # 97 minutes (2026-12-25). Four jobs, because the organization has about
+        # 20 machines for everything. The one with `unit` also does what isn't a
+        # test of the workspace. `host` and `runs` go together: cargo builds `sc`
+        # for them as it does for no other part.
+        parts: [host runs, core outside-found, found queue, unit outside]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     env:
@@ -82,9 +72,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           # Its own key leaves out the profiles, so a changed one was never saved.
-          # One for all that need the same dependencies: whoever is done first
-          # saves what it built, and the others would build the rest every time.
-          key: "${{ hashFiles('Cargo.toml') }}-${{ startsWith(matrix.parts, 'host') && 'host' || (startsWith(matrix.parts, 'core') || startsWith(matrix.parts, 'found')) && 'sc' || matrix.parts }}"
+          key: ${{ hashFiles('Cargo.toml') }}-${{ matrix.parts }}
           workspaces: |
             .
             ui

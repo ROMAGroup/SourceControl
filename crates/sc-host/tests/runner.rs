@@ -811,19 +811,26 @@ fn t468_a_runner_acts_without_a_word_of_its_host() {
     let _here =
         s.w.run_here(|set| set.runs.answer = Duration::from_secs(600));
     s.start();
-    // The program that had a run's tools is gone.
-    let run = s.open(&[]);
-    s.sh(run, "true");
-    let one = programs(&["agent", "runner", "one"], &s.box1.home);
     let kill = |how: &str, whom: &str| {
         let done = std::process::Command::new("kill")
             .args([how, whom])
             .status();
         assert!(done.unwrap().success());
     };
-    assert_eq!(one.len(), 1, "{one:?}");
-    kill("-9", &one[0]);
-    assert_eq!(s.until_over(run)["end"]["outcome"], "failed");
+    // The program that had a run's tools is gone. A run that its host refused
+    // is given five seconds to hear why, and this one has nothing to hear. A
+    // computer that is busy may take as long, but not every time.
+    let soon = (0..8).any(|_| {
+        let run = s.open(&[]);
+        s.sh(run, "true");
+        let one = programs(&["agent", "runner", "one"], &s.box1.home);
+        assert_eq!(one.len(), 1, "{one:?}");
+        let killed = Instant::now();
+        kill("-9", &one[0]);
+        assert_eq!(s.until_over(run)["end"]["outcome"], "failed");
+        killed.elapsed() < Duration::from_secs(5)
+    });
+    assert!(soon, "{}", s.said());
     // It is asked to stop.
     let run = s.open(&[]);
     s.sh(run, "echo more > more.txt");
