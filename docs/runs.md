@@ -177,7 +177,8 @@ to who may. Not what a run was told or did: that is its transcript.
 that was used, when, with what, and how the answer begins: 2,000 letters of a
 text, 1 MB in all. The runner sends it on after each tool, also of a run that is
 thrown away. Secrets are hidden as in all else; what the agent makes a secret
-with `env_set` was on the host until then. It is there for whoever may see the
+with `env_set` was on the host until then. A save that was written wrongly is
+left out whole. It is there for whoever may see the
 run, for 30 days after it ends, of each account's 50 newest runs. It lies in the
 host's database, so whoever runs the host can read it, and it is in the host's
 backups as long as those are kept.

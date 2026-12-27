@@ -143,6 +143,24 @@ impl Shape {
     }
 }
 
+/// Whether some run or person has a tool of this name.
+fn is_tool(name: &str) -> bool {
+    let all = |in_run| Shape {
+        here: true,
+        in_run,
+        open: true,
+        full: true,
+        commands: true,
+        language: true,
+        debug: true,
+        files: true,
+        web: true,
+        github: true,
+    };
+    let there = |in_run| tools_for(&all(in_run)).iter().any(|t| t["name"] == name);
+    there(true) || there(false)
+}
+
 fn tools_for(t: &Shape) -> Vec<Value> {
     let mut v = vec![];
     let mut add = |name: &str, reads: bool, about: &str, schema: Value| {
@@ -760,16 +778,21 @@ impl Server {
         }))
     }
 
+    fn offers(&self, name: &str) -> Res<bool> {
+        Ok(self.tools()?.iter().any(|t| t["name"] == name))
+    }
+
     /// Uses a tool. In an open run what was asked and answered goes on its
     /// record: no harness here keeps one.
     fn call(&self, name: &str, a: &Value) -> Res<String> {
         let r = self.do_call(name, a);
         if let Some(run) = self.run.as_ref().filter(|r| r.open) {
-            let (ok, said) = match &r {
-                Ok(t) => (true, t.clone()),
-                Err(e) => (false, e.to_string()),
+            let (how, said) = match &r {
+                Ok(t) => (agent::Call::Done, t.clone()),
+                Err(e) if is_tool(name) => (agent::Call::Refused, e.to_string()),
+                Err(e) => (agent::Call::Unknown, e.to_string()),
             };
-            agent::note_call(run, name, a, ok, &said)?;
+            agent::note_call(run, name, a, how, &said)?;
         }
         r
     }
@@ -777,7 +800,7 @@ impl Server {
     fn do_call(&self, name: &str, a: &Value) -> Res<String> {
         self.still_on()?;
         // A tool that is not offered is not there, whatever is asked.
-        if !self.tools()?.iter().any(|t| t["name"] == name) {
+        if !self.offers(name)? {
             return Err(format!("there is no tool called {:?} here", clean_line(name)).into());
         }
         let opt = |k: &str| a[k].as_str().filter(|s| !s.is_empty());
