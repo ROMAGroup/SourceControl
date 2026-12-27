@@ -329,13 +329,49 @@ fn rp_9_bootstrap_needs_one_more_commit_then_works() {
     assert!(second.is_ok() || first.is_ok(), "{first:?} {second:?}");
 }
 
-/// RP-10: cost. A long-lived hub, with one journal line for each commit.
+/// RP-10: cost. A long-lived hub: 1,500 commits, one journal line each.
+/// Creating a protected branch at the oldest commit walks the journal
+/// newest first and does an ancestor walk per line, twice. Must stay
+/// fast, since the hub holds its lock for the whole check and a refused
+/// attempt costs the same.
+#[test]
+fn rp_10_a_long_journal_does_not_stall_branch_creation() {
+    let t = two(
+        "public **\n",
+        &[(".sc-governance", "branch main rel\n"), ("a", "0\n")],
+    );
+    let mut ids = vec![t.first.clone()];
+    for i in 1..1500 {
+        write(&t.ra, "a", &format!("{i}\n"));
+        ids.push(commit(&t.a, &format!("c{i}")));
+    }
+    t.a.push(&t.h, "main", &person(), None, None).unwrap();
+    let j = t.h.join(".sc/journal.jsonl");
+    let mut s = fs::read_to_string(&j).unwrap();
+    for w in ids.windows(2) {
+        s.push_str(&format!(
+            "{{\"time\":1,\"branch\":\"main\",\"old\":\"{}\",\"new\":\"{}\",\"action\":\"push\",\"by\":{{}},\"prev\":\"\"}}\n",
+            w[0], w[1]
+        ));
+    }
+    fs::write(&j, s).unwrap();
+    set_branch(&t.ra, "rel", &ids[1]);
+    let start = Instant::now();
+    let r = t.a.push(&t.h, "rel", &person(), None, None);
+    let took = start.elapsed();
+    eprintln!("rp_10 took {took:?}");
+    assert!(took.as_secs() < 5, "creating rel took {took:?} ({r:?})");
+}
+
+/// RP-10 once more, for a walk that is cheap for each line and still grows with
+/// the journal, which 5 seconds for 1,500 lines let through.
+/// A long-lived hub, with one journal line for each commit.
 /// Creating a protected branch at the oldest commit walks the journal newest
 /// first and does an ancestor walk per line, twice. Each walk has to end where
 /// the line before began: the hub holds its lock for the whole check, and a
 /// refused attempt costs the same.
 #[test]
-fn rp_10_a_long_journal_does_not_stall_branch_creation() {
+fn rp_10_each_line_of_a_long_journal_is_walked_to_from_the_line_before() {
     const LINES: usize = 1_000;
     let hub_of = |n: usize| {
         let t = two(
