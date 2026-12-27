@@ -82,8 +82,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           # Its own key leaves out the profiles, so a changed one was never saved.
-          # One for all that build the same packages (xtask, `Part::packages`).
-          key: "${{ hashFiles('Cargo.toml') }}-${{ startsWith(matrix.parts, 'host') && 'host' || (startsWith(matrix.parts, 'queue') || startsWith(matrix.parts, 'outside')) && 'all' || matrix.parts == 'unit' && 'unit' || 'sc' }}"
+          # One for all that need the same dependencies: whoever is done first
+          # saves what it built, and the others would build the rest every time.
+          key: "${{ hashFiles('Cargo.toml') }}-${{ startsWith(matrix.parts, 'host') && 'host' || (startsWith(matrix.parts, 'core') || startsWith(matrix.parts, 'found')) && 'sc' || matrix.parts }}"
           workspaces: |
             .
             ui
