@@ -41,22 +41,6 @@ fn a_burst_of_load_neither_fails_linear_nor_hides_quadratic() {
     assert!(!passes(20_000, &[100, 400], &[1_600]));
 }
 
-/// Times of linear work, measured on a machine with six times as much to do
-/// as it has processors for: one small run met a quiet moment, no large one.
-#[test]
-fn one_quiet_moment_on_an_overloaded_machine_does_not_fail_linear() {
-    let small = [100, 38, 80, 84, 92, 88, 95, 93, 112, 103, 100, 101];
-    assert!(passes(5_000, &small, &[360, 319, 380, 347, 399, 350]));
-    // Quadratic work there, with a quiet moment for a small run or a large one.
-    let large = [1_440, 1_276, 1_520, 1_388, 1_596, 1_400];
-    assert!(!passes(5_000, &small, &large));
-    assert!(!passes(
-        5_000,
-        &small,
-        &[1_440, 1_276, 600, 1_388, 1_596, 1_400]
-    ));
-}
-
 #[test]
 fn one_quadratic_step_among_linear_ones_fails() {
     let times = |all: [u64; 2]| move || all.map(Duration::from_millis).to_vec();

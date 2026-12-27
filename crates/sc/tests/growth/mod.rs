@@ -88,12 +88,6 @@ pub fn assert_linear(what: &str, most: Duration, mut small: impl FnMut(), mut la
 /// of each counts, so a burst of load during one of them cannot hide a
 /// quadratic cost (that takes two bursts around a quiet large run) nor, over
 /// the rounds, fail a linear one.
-///
-/// On a machine that is overloaded all the time, one small run can meet a
-/// quiet moment that no large one gets, and the best times are then far apart
-/// for linear work too. So before it fails, the middle times are compared as
-/// well: one quiet moment does not move those, and quadratic work is as far
-/// apart in them, also when half of the small runs are slowed.
 pub fn assert_linear_steps(
     steps: &[&str],
     most: Duration,
@@ -101,7 +95,6 @@ pub fn assert_linear_steps(
     mut large: impl FnMut() -> Vec<Duration>,
 ) {
     let mut best = vec![(Duration::MAX, Duration::MAX); steps.len()];
-    let mut all = vec![(Vec::new(), Vec::new()); steps.len()];
     let start = Instant::now();
     for round in 0..ROUNDS {
         if round >= 2 && start.elapsed() > most {
@@ -119,36 +112,19 @@ pub fn assert_linear_steps(
             let (s, l) = &mut best[i];
             *s = (*s).min(before[i]).min(after[i]);
             *l = (*l).min(big[i]);
-            all[i].0.extend([before[i], after[i]]);
-            all[i].1.push(big[i]);
-            linear &= *l < FLOOR || is_linear(*s, *l);
+            linear &= *l < FLOOR || l.as_secs_f64() < s.as_secs_f64() * LIMIT;
         }
         if linear {
             return;
         }
     }
-    let mut linear = true;
-    for ((what, (s, l)), (mut small, mut large)) in steps.iter().zip(&best).zip(all) {
-        small.sort();
-        large.sort();
-        // Of the two in the middle, those that are further apart.
-        let (ms, ml) = (small[(small.len() - 1) / 2], large[large.len() / 2]);
-        linear &= *l < FLOOR || is_linear(*s, *l) || is_linear(ms, ml);
+    for (what, (s, l)) in steps.iter().zip(&best) {
         eprintln!(
-            "{what}: {STEP} times the input took {:.1} times as long (small {s:?}, large {l:?}), \
-             in the middle {:.1} times (small {ms:?}, large {ml:?})",
-            l.as_secs_f64() / s.as_secs_f64(),
-            ml.as_secs_f64() / ms.as_secs_f64()
+            "{what}: {STEP} times the input took {:.1} times as long (small {s:?}, large {l:?})",
+            l.as_secs_f64() / s.as_secs_f64()
         );
-    }
-    if linear {
-        return;
     }
     panic!(
         "grows faster than linear: over {LIMIT} times as long for {STEP} times the input; see the lines above"
     );
-}
-
-fn is_linear(small: Duration, large: Duration) -> bool {
-    large.as_secs_f64() < small.as_secs_f64() * LIMIT
 }
