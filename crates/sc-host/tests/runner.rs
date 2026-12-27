@@ -1030,12 +1030,40 @@ fn t612_a_transcript_is_read_during_the_run_and_after_it() {
         (&json!("run"), &json!(true))
     );
     assert!(said.contains(secret));
-    // Refused, and not known for a secret: its value is left out all the same.
+    // Written wrongly, so that nobody knows it for a secret: left out all the same.
     let other = "battery-staple-horse";
-    let set = json!({ "kind": "Secret", "name": "WORD", "value": other });
-    assert!(!s.tool(run, "env_set", set).0);
+    let wrong = [
+        (
+            "env_set",
+            json!({ "kind": "Secret", "name": "WORD", "value": other }),
+        ),
+        (
+            "env_set",
+            json!({ "kind": "secret", "name": format!("W={other}") }),
+        ),
+        ("env_set", json!(["secret", "WORD", other])),
+        (
+            "env-set",
+            json!({ "kind": "secret", "name": "WORD", "value": other }),
+        ),
+    ];
+    for (tool, set) in wrong {
+        let q = json!({ "name": tool, "arguments": set });
+        let said = s.past(run, "tools/call", q);
+        assert!(said.contains("isError") || said.contains("error"), "{said}");
+    }
+    let set = json!({ "kind": "secret", "name": "WORD", "Value": other });
+    s.past(
+        run,
+        "tools/call",
+        json!({ "name": "env_set", "arguments": set }),
+    );
     let said = read(&["--json"]);
-    assert!(said.contains("env_set") && !said.contains(other), "{said}");
+    assert!(
+        said.contains("env_set") && said.contains("env-set"),
+        "{said}"
+    );
+    assert!(!said.contains(other), "{said}");
     let set = json!({ "kind": "secret", "name": "WORD", "value": secret });
     assert!(s.tool(run, "env_set", set).0);
     // Across the place where a long answer is cut.

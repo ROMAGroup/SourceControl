@@ -2442,13 +2442,62 @@ pub fn stop(id: &str) -> Result<Run> {
     )))
 }
 
+/// How the use of a tool went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Call {
+    /// It did what it was asked.
+    Done,
+    /// It did not.
+    Refused,
+    /// There is no such tool.
+    Unknown,
+}
+
+/// What goes on record of a tool's use: what was asked and answered, without a
+/// value that was or may have been meant as a secret and that nobody knows for
+/// one. `env_set` is where secrets are handed over. One that it refused is
+/// wrong somewhere, and where its value stands is anybody's guess; `env-set` is
+/// a tool that there is not. So nothing of those is kept but that they were.
+fn without_values(
+    tool: &str,
+    asked: &serde_json::Value,
+    how: Call,
+    said: &str,
+) -> (serde_json::Value, String) {
+    let why = match how {
+        Call::Unknown => "there is no such tool, and what it was asked is left out",
+        Call::Refused if tool == "env_set" => {
+            "refused; what was asked is left out, as it may hold a secret"
+        }
+        _ if tool == "env_set" => {
+            let mut asked = asked.clone();
+            let secret = asked["kind"] == "secret";
+            if let Some(a) = asked.as_object_mut() {
+                let all = a.len();
+                a.retain(|k, _| ["kind", "name", "value"].contains(&k.as_str()));
+                if a.len() < all {
+                    a.insert("others".into(), "(left out)".into());
+                }
+                if let Some(v) = a.get_mut("value")
+                    && (secret || !v.is_string())
+                {
+                    *v = "(left out)".into();
+                }
+            }
+            return (asked, said.into());
+        }
+        _ => return (asked.clone(), said.into()),
+    };
+    (serde_json::json!({}), why.into())
+}
+
 /// Puts a tool an open run used on its record: what was asked, and how the
 /// answer starts. Without the values of secrets.
 pub fn note_call(
     r: &Run,
     tool: &str,
     asked: &serde_json::Value,
-    ok: bool,
+    how: Call,
     said: &str,
 ) -> Result<()> {
     let l = if r.shell {
@@ -2457,16 +2506,16 @@ pub fn note_call(
         Local::default()
     };
     let hide = hide_of(r, &l, &[]);
-    let mut l = serde_json::json!({
-        "time": now(), "tool": tool, "asked": asked, "ok": ok,
+    let (asked, said) = without_values(tool, asked, how, said);
+    let tool = match how == Call::Unknown && !crate::ring::is_name(tool) {
+        true => "(what is no tool's name)",
+        false => tool,
+    };
+    let l = serde_json::json!({
+        "time": now(), "tool": tool, "asked": asked, "ok": how == Call::Done,
         // Hidden first: half a secret is not known for one.
-        "answer": shortened(&hide.text(said), 2000),
+        "answer": shortened(&hide.text(&said), 2000),
     });
-    // The one place where a secret is handed over. One that was refused may
-    // have been meant as one, by a `kind` that there is not.
-    if tool == "env_set" && (!ok || asked["kind"] == "secret") && !asked["value"].is_null() {
-        l["asked"]["value"] = "(left out)".into();
-    }
     let line = hide.text(&format!("{l}\n"));
     let dir = dir_of(&r.id)?;
     let _held = notes_lock(&dir)?;
@@ -3311,6 +3360,61 @@ pub fn connect_command(
 mod tests {
     use super::*;
     use std::process::Command;
+
+    /// T612: a secret that was handed over wrongly is nobody's to know, so what
+    /// was asked then is not kept, nor an answer that may repeat it.
+    #[test]
+    fn t612_a_secret_written_wrongly_is_not_kept() {
+        use serde_json::json;
+        const S: &str = "battery-staple-horse";
+        let kept = |tool: &str, asked: serde_json::Value, how: Call| {
+            let (a, said) = without_values(tool, &asked, how, &format!("{asked} is wrong"));
+            format!("{a} {said}")
+        };
+        for (tool, asked, how) in [
+            (
+                "env_set",
+                json!({ "kind": "Secret", "name": "W", "value": S }),
+                Call::Refused,
+            ),
+            (
+                "env_set",
+                json!({ "kind": "secret", "name": "W", "Value": S }),
+                Call::Refused,
+            ),
+            (
+                "env_set",
+                json!({ "kind": "secret", "name": format!("W={S}") }),
+                Call::Refused,
+            ),
+            ("env_set", json!({ "kind": S, "name": "W" }), Call::Refused),
+            ("env_set", json!({ S: 1 }), Call::Refused),
+            ("env_set", json!(["secret", "W", S]), Call::Refused),
+            ("env_set", json!(S), Call::Refused),
+            (
+                "env-set",
+                json!({ "kind": "secret", "name": "W", "value": S }),
+                Call::Unknown,
+            ),
+        ] {
+            let k = kept(tool, asked.clone(), how);
+            assert!(!k.contains(S) && k.contains("left out"), "{asked}: {k}");
+        }
+        // One that was accepted keeps what it says rightly, and no more.
+        let of = |asked| without_values("env_set", &asked, Call::Done, "set").0;
+        let a = of(json!({ "kind": "secret", "name": "W", "value": S, "Value": S, S: 1 }));
+        assert!(a["name"] == "W" && !a.to_string().contains(S), "{a}");
+        let a = of(json!({ "kind": "var", "name": "W", "value": [S] }));
+        assert!(!a.to_string().contains(S), "{a}");
+        let var = json!({ "kind": "var", "name": "W", "value": "1" });
+        assert_eq!(of(var.clone()), var);
+        // Other tools are kept as they were.
+        let run = json!({ "command": "false" });
+        assert_eq!(
+            without_values("run", &run, Call::Refused, "no"),
+            (run.clone(), "no".into())
+        );
+    }
 
     fn a_run() -> Run {
         serde_json::from_value(json!({

@@ -760,16 +760,23 @@ impl Server {
         }))
     }
 
+    fn offers(&self, name: &str) -> Res<bool> {
+        Ok(self.tools()?.iter().any(|t| t["name"] == name))
+    }
+
     /// Uses a tool. In an open run what was asked and answered goes on its
     /// record: no harness here keeps one.
     fn call(&self, name: &str, a: &Value) -> Res<String> {
         let r = self.do_call(name, a);
         if let Some(run) = self.run.as_ref().filter(|r| r.open) {
-            let (ok, said) = match &r {
-                Ok(t) => (true, t.clone()),
-                Err(e) => (false, e.to_string()),
+            let (how, said) = match &r {
+                Ok(t) => (agent::Call::Done, t.clone()),
+                Err(e) if self.offers(name).unwrap_or(false) => {
+                    (agent::Call::Refused, e.to_string())
+                }
+                Err(e) => (agent::Call::Unknown, e.to_string()),
             };
-            agent::note_call(run, name, a, ok, &said)?;
+            agent::note_call(run, name, a, how, &said)?;
         }
         r
     }
@@ -777,7 +784,7 @@ impl Server {
     fn do_call(&self, name: &str, a: &Value) -> Res<String> {
         self.still_on()?;
         // A tool that is not offered is not there, whatever is asked.
-        if !self.tools()?.iter().any(|t| t["name"] == name) {
+        if !self.offers(name)? {
             return Err(format!("there is no tool called {:?} here", clean_line(name)).into());
         }
         let opt = |k: &str| a[k].as_str().filter(|s| !s.is_empty());
