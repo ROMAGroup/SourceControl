@@ -1030,6 +1030,12 @@ fn t612_a_transcript_is_read_during_the_run_and_after_it() {
         (&json!("run"), &json!(true))
     );
     assert!(said.contains(secret));
+    // Refused, and not known for a secret: its value is left out all the same.
+    let other = "battery-staple-horse";
+    let set = json!({ "kind": "Secret", "name": "WORD", "value": other });
+    assert!(!s.tool(run, "env_set", set).0);
+    let said = read(&["--json"]);
+    assert!(said.contains("env_set") && !said.contains(other), "{said}");
     let set = json!({ "kind": "secret", "name": "WORD", "value": secret });
     assert!(s.tool(run, "env_set", set).0);
     // Across the place where a long answer is cut.
@@ -1183,6 +1189,32 @@ fn t614_a_run_starts_only_the_language_servers_its_runners_owner_named() {
     for t in <[String; 2]>::from(s.tools(run)) {
         assert!(!t.contains(ASK) && t.contains("file_read"), "{t}");
     }
+}
+
+/// T614: whoever stops a run waits for no language server that never answers.
+#[test]
+fn t614_a_stop_does_not_wait_for_a_language_server() {
+    if no_box() {
+        return;
+    }
+    const STUCK: &str = "#!/bin/sh\nexec sleep 600\n";
+    let s = Studio::with(&format!("{LIMITS}language gopls\n"), &[("gopls", STUCK)]);
+    let run = s.open(&[]);
+    s.tool(run, "file_write", json!({ "path": "a.go", "text": "x\n" }));
+    let n = run.to_string();
+    let before = s.show(run)["said"].as_u64();
+    std::thread::scope(|t| {
+        let waits = t.spawn(|| s.tool(run, "language", json!({ "path": "a.go" })));
+        while s.show(run)["said"].as_u64() == before {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let since = Instant::now();
+        s.ada.sc(&["agent", "stop", "--on", "studio", &n]);
+        // By itself the tool gives up after two minutes.
+        let took = since.elapsed();
+        assert!(took < Duration::from_secs(60), "{took:?}\n{}", s.said());
+        waits.join().unwrap();
+    });
 }
 
 /// Speaks as a debugger does: stops once at line 2 of `a.c`, answers each

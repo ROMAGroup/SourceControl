@@ -16,7 +16,7 @@ built it. The red team is another session's.
 | Secrets | Hidden before the transcript is kept and again before it is cut. One that is made a secret later has all of it sent anew. Not covered: backups of the host from before that |
 | What a run may start | Nothing more, until the runner's owner writes it in a file that only they write. It is read at each run anew. A host or a person cannot ask for it |
 | Everything ends | Servers, debuggers and their programs end before the work is judged and committed, and with the run's control group |
-| Old data stays readable | The migration adds a table and a column; a host of before refuses the new questions. A run goes on without a transcript there, but not with `language` or `debug`: the host comes first. Neither was tried with a real older host |
+| Old data stays readable | The migration adds a table and a column; a host of before refuses the new questions. A run goes on without a transcript there, but not with `language` or `debug`: the host comes first. The review tried both with the host of the commit before |
 | Each threat marked mitigated has a test | Yes, named in its row |
 
 ## Not built: secrets for a run
