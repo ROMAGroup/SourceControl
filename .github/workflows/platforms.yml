@@ -288,10 +288,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ hashFiles('Cargo.toml') }}
-      - run: cargo build --locked -p sc
-        working-directory: .
       - run: flutter config --no-analytics
-      - run: flutter pub get --enforce-lockfile
+      - name: Build sc, and fetch the app's packages meanwhile
+        run: |
+          (cd .. && cargo build --locked -p sc) &
+          flutter pub get --enforce-lockfile
+          wait $!
       # On every PR these run on Linux only. Here the app also works with a
       # real sc: files, commands, environment.
       - run: flutter test
