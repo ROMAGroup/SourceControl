@@ -301,6 +301,13 @@ fn t203_one_of_a_batch_changes_during_the_test() {
                 q.add("b1", &me);
             }
         }
+        // The one taken out: the lander looks at the line while it tests, and
+        // stops by itself. The one replaced: the test ends before it looks.
+        let from = Instant::now();
+        while how == "remove" && !cfg!(windows) && !t.is_finished() {
+            assert!(from.elapsed() < Duration::from_secs(20), "it tests on");
+            std::thread::sleep(Duration::from_millis(10));
+        }
         fs::write(&go, "").unwrap();
         let (step, mut l) = t.join().unwrap();
         assert!(matches!(step, Step::Again { .. }), "{how}: {step:?}");

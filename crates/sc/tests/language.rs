@@ -774,6 +774,15 @@ fn finds_nothing(k: &Desk) -> String {
     format!("when \"method\":\"textDocument/didOpen\"\n{all}\n")
 }
 
+/// One that never says anything of a file is waited for a while, not for
+/// ever: then its silence counts as no errors.
+#[test]
+fn a_server_that_says_nothing_of_a_file_is_not_waited_for_without_end() {
+    let k = Desk::new(HELLO).on();
+    let o = k.out(&["language", "errors", "a.toy", "--seconds", "20"]);
+    assert!(o.status.success(), "{}", text(&o.stderr));
+}
+
 /// What a server finds after a change is said also when it is what the errors
 /// from before came to by themselves: an editor may have moved them otherwise.
 #[test]
