@@ -390,16 +390,6 @@ jobs:
         run: shellcheck -S warning packaging/*.sh packaging/*/*.sh
       - name: Build it
         run: bash packaging/${{ runner.os == 'Linux' && 'linux/box.sh' || 'build.sh' }}
-      - name: PROBE the licences as main writes them, and as this does
-        run: |
-          git show 2c89769:packaging/notices.sh > packaging/notices-old.sh
-          time bash packaging/notices-old.sh > "$RUNNER_TEMP/old.txt"
-          time bash packaging/notices.sh > "$RUNNER_TEMP/new.txt"
-          rm packaging/notices-old.sh
-          cmp "$RUNNER_TEMP/old.txt" "$RUNNER_TEMP/new.txt"
-          cmp "$RUNNER_TEMP/new.txt" target/installer/files/licenses/sc.txt || echo "the built one differs"
-          wc "$RUNNER_TEMP/old.txt" "$RUNNER_TEMP/new.txt"
-          sha256sum "$RUNNER_TEMP/old.txt" "$RUNNER_TEMP/new.txt"
       - name: Install, update, break and remove it (Windows)
         if: runner.os == 'Windows'
         run: bash packaging/test/windows.sh target/installer/*.msi target/installer/files
