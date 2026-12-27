@@ -569,7 +569,10 @@ impl Host {
         let Some(times) = self.floods.count(what, &key, Instant::now()) else {
             return;
         };
-        self.write_flood(what, who, Some(from), times).await;
+        // The host's own work: on their account it would come after the wait
+        // that they are told, and make that too short.
+        let write = self.write_flood(what, who, Some(from), times);
+        PAYER.scope(None, write).await;
     }
 
     async fn write_flood(
