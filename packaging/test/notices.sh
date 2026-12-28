@@ -25,13 +25,13 @@ END
 chmod +x "$at/bin/cargo"
 PATH=$at/bin:$PATH
 
-# With its path as Windows has it.
-files='{"name":"files","version":"1.0.0","license":"Apache-2.0","repository":"https://files.example",
+# With its path as Windows has it, and a character that parts fields in one.
+files='{"name":"files","version":"1.0.0","license":"Apache-2.0","repository":"https://files\u001f.example",
   "manifest_path":"of\\files-1.0.0\\Cargo.toml","authors":["Not Said <n@files.example>"]}'
-# No text of its own, a line that ends within a name and one after the last, and
+# No text of its own, a line that ends within a name and two after the last, and
 # in two names the characters that part packages and fields.
 none='{"name":"none","version":"2.1.0+x","license":"MIT OR Zlib","repository":null,
-  "manifest_path":"of/none-2.1.0+x/Cargo.toml","authors":["Ann\u001eA. <ann@none.example>","Bob\nand Cy <b@none.example>","Dee\u001fE.\r\n"]}'
+  "manifest_path":"of/none-2.1.0+x/Cargo.toml","authors":["Ann\u001eA. <ann@none.example>","Bob\nand Cy <b@none.example>","Dee\u001fE.\n\r\n"]}'
 # In the workspace and in no program: nothing is said of it.
 other='{"name":"other","version":"9.0.0","license":null,"repository":null,"manifest_path":"x/Cargo.toml","authors":[]}'
 
@@ -56,7 +56,7 @@ cat >"$at/right.txt" <<'END'
 SourceControl contains this work of others.
 
 ==== files 1.0.0 (Apache-2.0)
-==== https://files.example
+==== https://files .example
 
 and as others spell it
 
