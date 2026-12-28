@@ -25,10 +25,11 @@ SOFTWARE.'
 cargo fetch --locked --quiet
 meta=$(cargo metadata --locked --format-version 1)
 # All that is asked of a package, read once: to start jq for each took a minute
-# on Windows. A field ends at the character 31 and a package at 30, which no
-# text of a person holds; a line can end in the middle of a field.
+# on Windows. A field ends at the character 31 and a package at 30, so a text
+# with one of these gets a space there; a line can end in the middle of a field.
 facts=$(jq -j '.packages[] | ([.name + " " + .version, .license // "", .repository // "", .manifest_path,
-  ([.authors[] | sub(" *<.*"; "")] | join(", "))] | join("\u001f")), "\u001e"' <<<"$meta" | tr -d '\r')
+  ([.authors[] | sub(" *<.*"; "")] | join(", ") | sub("\\s+\\z"; ""))]
+  | map(gsub("[\u001e\u001f]"; " ")) | join("\u001f")), "\u001e"' <<<"$meta" | tr -d '\r')
 declare -A licenses pages manifests authors
 while IFS=$'\x1f' read -r -d $'\x1e' id license page manifest people; do
   [ -z "${manifests[$id]:-}" ] || { echo "Two packages are called $id" >&2; exit 1; }

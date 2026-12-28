@@ -1077,6 +1077,43 @@ async fn a_stop_says_so_and_closes_everything() {
     assert_eq!(l[0].what, "host.stop");
 }
 
+/// Nor does it wait for who is signed in and says nothing, for whom it has much
+/// more patience than for a stranger. Both limits it could wait for are longer
+/// than this test lets it take.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_does_not_wait_for_who_is_signed_in_and_silent() {
+    let h = start(|s| {
+        s.drain = LONG;
+        assert!(s.idle > LONG);
+    })
+    .await;
+    let mut silent = Vec::new();
+    for asks_first in [false, true] {
+        let mut c = h.raw().await;
+        c.send(&hello(Some(&h.token("ada").1))).await.unwrap();
+        assert_eq!(c.recv().await.unwrap().unwrap().kind, Kind::Hello);
+        if asks_first {
+            let ask = sc::sync::frame(Kind::Ask, 1, &Ask::Repositories {}).unwrap();
+            c.send(&ask).await.unwrap();
+            let f = c.recv().await.unwrap().unwrap();
+            assert!(sc::sync::read::<Repositories>(&f).is_some(), "{f:?}");
+        }
+        c.set_idle_timeout(LONG);
+        silent.push(c);
+    }
+    let gone = async {
+        h.end().await;
+        for mut c in silent {
+            let f = c.recv().await.unwrap().unwrap();
+            let f: Fault = sc::sync::read(&f).unwrap();
+            assert_eq!(f.kind, FaultKind::Stopping);
+            assert!(matches!(c.recv().await, Ok(None) | Err(_)), "closed");
+        }
+    };
+    let gone = tokio::time::timeout(LONG / 2, gone).await;
+    gone.expect("it waited for who says nothing");
+}
+
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn the_program_runs_answers_and_stops_when_the_system_says_so() {
